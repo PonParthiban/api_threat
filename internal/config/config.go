@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -24,7 +25,91 @@ const (
 	DefaultCheckpointOverlap          = 5 * time.Minute
 	DefaultSoftDeleteRemovedIndicator = false
 	DefaultInitialLookbackDays        = 0
+
+	DefaultServerAddr            = "127.0.0.1:8080"
+	DefaultServerReadTimeout     = 10 * time.Second
+	DefaultServerWriteTimeout    = 15 * time.Second
+	DefaultServerIdleTimeout     = 60 * time.Second
+	DefaultServerShutdownTimeout = 10 * time.Second
+	DefaultServerQueryTimeout    = 5 * time.Second
 )
+
+// ServerConfig holds validated HTTP server configuration for cmd/server.
+type ServerConfig struct {
+	ListenAddr      string
+	ReadTimeout     time.Duration
+	WriteTimeout    time.Duration
+	IdleTimeout     time.Duration
+	ShutdownTimeout time.Duration
+	QueryTimeout    time.Duration
+}
+
+// LoadServerConfig reads and validates REST API server configuration from .env and environment variables.
+func LoadServerConfig() (ServerConfig, error) {
+	if err := godotenv.Load(); err != nil {
+		log.Println(".env file not found, checking system environment")
+	}
+
+	cfg := ServerConfig{
+		ListenAddr:      DefaultServerAddr,
+		ReadTimeout:     DefaultServerReadTimeout,
+		WriteTimeout:    DefaultServerWriteTimeout,
+		IdleTimeout:     DefaultServerIdleTimeout,
+		ShutdownTimeout: DefaultServerShutdownTimeout,
+		QueryTimeout:    DefaultServerQueryTimeout,
+	}
+
+	if rawAddr := strings.TrimSpace(os.Getenv("SERVER_ADDR")); rawAddr != "" {
+		host, port, err := net.SplitHostPort(rawAddr)
+		if err != nil || port == "" {
+			return ServerConfig{}, fmt.Errorf("invalid SERVER_ADDR %q: expected host:port", rawAddr)
+		}
+		_ = host
+		cfg.ListenAddr = rawAddr
+	}
+
+	var err error
+	if cfg.ReadTimeout, err = parsePositiveDuration("SERVER_READ_TIMEOUT", cfg.ReadTimeout); err != nil {
+		return ServerConfig{}, err
+	}
+	if cfg.WriteTimeout, err = parsePositiveDuration("SERVER_WRITE_TIMEOUT", cfg.WriteTimeout); err != nil {
+		return ServerConfig{}, err
+	}
+	if cfg.IdleTimeout, err = parsePositiveDuration("SERVER_IDLE_TIMEOUT", cfg.IdleTimeout); err != nil {
+		return ServerConfig{}, err
+	}
+	if cfg.ShutdownTimeout, err = parsePositiveDuration("SERVER_SHUTDOWN_TIMEOUT", cfg.ShutdownTimeout); err != nil {
+		return ServerConfig{}, err
+	}
+	if cfg.QueryTimeout, err = parsePositiveDuration("SERVER_QUERY_TIMEOUT", cfg.QueryTimeout); err != nil {
+		return ServerConfig{}, err
+	}
+
+	if cfg.QueryTimeout >= cfg.WriteTimeout {
+		return ServerConfig{}, fmt.Errorf(
+			"SERVER_QUERY_TIMEOUT (%s) must be strictly less than SERVER_WRITE_TIMEOUT (%s)",
+			cfg.QueryTimeout,
+			cfg.WriteTimeout,
+		)
+	}
+
+	return cfg, nil
+}
+
+func parsePositiveDuration(envKey string, fallback time.Duration) (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv(envKey))
+	if raw == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: %w", envKey, raw, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("%s must be > 0, got %s", envKey, d)
+	}
+	return d, nil
+}
 
 // Config holds validated collector configuration loaded from environment variables.
 type Config struct {

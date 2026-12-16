@@ -1,0 +1,249 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"alienvault-collector/internal/repository"
+	"alienvault-collector/internal/services"
+)
+
+type apiErrorBody struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type apiErrorResponse struct {
+	Error apiErrorBody `json:"error"`
+}
+
+type healthResponse struct {
+	Status   string `json:"status"`
+	Database string `json:"database"`
+}
+
+// Handler exposes read-only REST endpoints backed by services.QueryService.
+type Handler struct {
+	svc services.QueryService
+}
+
+// NewRouter builds a net/http ServeMux with all read-only Stage 5 endpoints.
+func NewRouter(svc services.QueryService) http.Handler {
+	h := &Handler{svc: svc}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", h.handleHealth)
+	mux.HandleFunc("GET /api/v1/pulses", h.handleListPulses)
+	mux.HandleFunc("GET /api/v1/pulses/{id}", h.handleGetPulse)
+	mux.HandleFunc("GET /api/v1/pulses/{id}/indicators", h.handleListPulseIndicators)
+	mux.HandleFunc("GET /api/v1/indicators", h.handleLookupIndicator)
+	mux.HandleFunc("GET /", h.handleNotFound)
+
+	return mux
+}
+
+func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if err := rejectAllQueryParams(r.URL.Query()); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+
+	if err := h.svc.HealthCheck(r.Context()); err != nil {
+		log.Printf("Health check failed: %v", err)
+		writeJSON(w, http.StatusServiceUnavailable, struct {
+			Status   string       `json:"status"`
+			Database string       `json:"database"`
+			Error    apiErrorBody `json:"error"`
+		}{
+			Status:   "unhealthy",
+			Database: "unavailable",
+			Error: apiErrorBody{
+				Code:    "service_unavailable",
+				Message: "database unavailable",
+			},
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, healthResponse{
+		Status:   "ok",
+		Database: "ok",
+	})
+}
+
+func (h *Handler) handleListPulses(w http.ResponseWriter, r *http.Request) {
+	limit, offset, err := parsePaginationParams(r.URL.Query(), "limit", "offset")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+
+	resp, err := h.svc.ListPulses(r.Context(), limit, offset)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleGetPulse(w http.ResponseWriter, r *http.Request) {
+	if err := rejectAllQueryParams(r.URL.Query()); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "pulse id is required")
+		return
+	}
+
+	pulse, err := h.svc.GetPulse(r.Context(), id)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, pulse)
+}
+
+func (h *Handler) handleListPulseIndicators(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "pulse id is required")
+		return
+	}
+
+	limit, offset, err := parsePaginationParams(r.URL.Query(), "limit", "offset")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+
+	resp, err := h.svc.ListPulseIndicators(r.Context(), id, limit, offset)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleLookupIndicator(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, offset, err := parsePaginationParams(q, "value", "limit", "offset")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+
+	vals, ok := q["value"]
+	if !ok || len(vals) == 0 || strings.TrimSpace(vals[0]) == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "query parameter 'value' is required")
+		return
+	}
+	if len(vals) > 1 {
+		writeError(w, http.StatusBadRequest, "bad_request", "query parameter 'value' must be specified at most once")
+		return
+	}
+
+	resp, err := h.svc.LookupIndicator(r.Context(), vals[0], limit, offset)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleNotFound(w http.ResponseWriter, r *http.Request) {
+	writeError(w, http.StatusNotFound, "not_found", "endpoint not found")
+}
+
+func (h *Handler) writeServiceError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, services.ErrInvalidInput):
+		msg := strings.TrimPrefix(err.Error(), services.ErrInvalidInput.Error()+": ")
+		writeError(w, http.StatusBadRequest, "bad_request", msg)
+	case errors.Is(err, repository.ErrNotFound):
+		writeError(w, http.StatusNotFound, "not_found", "resource not found")
+	default:
+		log.Printf("Internal API error: %v", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
+	}
+}
+
+func rejectAllQueryParams(q url.Values) error {
+	for k := range q {
+		return fmt.Errorf("unexpected query parameter %q", k)
+	}
+	return nil
+}
+
+func parsePaginationParams(q url.Values, allowedKeys ...string) (limit int, offset int, err error) {
+	allowed := make(map[string]struct{}, len(allowedKeys))
+	for _, k := range allowedKeys {
+		allowed[k] = struct{}{}
+	}
+	for k := range q {
+		if _, ok := allowed[k]; !ok {
+			return 0, 0, fmt.Errorf("unknown query parameter %q", k)
+		}
+	}
+
+	limit = services.DefaultQueryLimit
+	if vals, exists := q["limit"]; exists {
+		if len(vals) != 1 {
+			return 0, 0, errors.New("query parameter 'limit' must be specified at most once")
+		}
+		parsed, convErr := strconv.Atoi(strings.TrimSpace(vals[0]))
+		if convErr != nil {
+			return 0, 0, fmt.Errorf("invalid 'limit' parameter: must be an integer")
+		}
+		if parsed < 1 || parsed > services.MaxQueryLimit {
+			return 0, 0, fmt.Errorf("'limit' must be between 1 and %d", services.MaxQueryLimit)
+		}
+		limit = parsed
+	}
+
+	offset = 0
+	if vals, exists := q["offset"]; exists {
+		if len(vals) != 1 {
+			return 0, 0, errors.New("query parameter 'offset' must be specified at most once")
+		}
+		parsed, convErr := strconv.Atoi(strings.TrimSpace(vals[0]))
+		if convErr != nil {
+			return 0, 0, fmt.Errorf("invalid 'offset' parameter: must be an integer")
+		}
+		if parsed < 0 {
+			return 0, 0, errors.New("'offset' must be >= 0")
+		}
+		offset = parsed
+	}
+
+	return limit, offset, nil
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, apiErrorResponse{
+		Error: apiErrorBody{
+			Code:    code,
+			Message: message,
+		},
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(payload); err != nil {
+		log.Printf("Failed to encode HTTP JSON response: %v", err)
+	}
+}

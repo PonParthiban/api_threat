@@ -1,0 +1,196 @@
+package services
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"alienvault-collector/internal/models"
+	"alienvault-collector/internal/repository"
+)
+
+const (
+	DefaultQueryLimit = 20
+	MaxQueryLimit     = 100
+
+	defaultAPIQueryTimeout  = 5 * time.Second
+	defaultHealthPingBudget = 2 * time.Second
+)
+
+// ErrInvalidInput indicates invalid query or path arguments from a caller.
+var ErrInvalidInput = errors.New("invalid input")
+
+// QueryService defines read-only operations exposed by the REST API.
+type QueryService interface {
+	HealthCheck(ctx context.Context) error
+	ListPulses(ctx context.Context, limit, offset int) (models.PaginatedPulses, error)
+	GetPulse(ctx context.Context, id string) (models.PulseRecord, error)
+	ListPulseIndicators(ctx context.Context, pulseID string, limit, offset int) (models.PaginatedIndicators, error)
+	LookupIndicator(ctx context.Context, value string, limit, offset int) (models.IndicatorLookupResponse, error)
+}
+
+// PulseQueryService validates inputs, enforces query timeouts, and delegates to PulseQueryRepository.
+type PulseQueryService struct {
+	repo         repository.PulseQueryRepository
+	queryTimeout time.Duration
+}
+
+var _ QueryService = (*PulseQueryService)(nil)
+
+// NewPulseQueryService constructs a PulseQueryService with queryTimeout per DB operation.
+func NewPulseQueryService(repo repository.PulseQueryRepository, queryTimeout time.Duration) *PulseQueryService {
+	if queryTimeout <= 0 {
+		queryTimeout = defaultAPIQueryTimeout
+	}
+	return &PulseQueryService{
+		repo:         repo,
+		queryTimeout: queryTimeout,
+	}
+}
+
+// HealthCheck verifies PostgreSQL reachability within a short bounded timeout.
+func (s *PulseQueryService) HealthCheck(ctx context.Context) error {
+	if s == nil || s.repo == nil {
+		return errors.New("query service repository is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	timeout := s.queryTimeout
+	if timeout > defaultHealthPingBudget {
+		timeout = defaultHealthPingBudget
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	return s.repo.Ping(pingCtx)
+}
+
+// ListPulses returns paginated pulses ordered newest modified first.
+func (s *PulseQueryService) ListPulses(ctx context.Context, limit, offset int) (models.PaginatedPulses, error) {
+	if s == nil || s.repo == nil {
+		return models.PaginatedPulses{}, errors.New("query service repository is nil")
+	}
+	if err := validatePagination(limit, offset); err != nil {
+		return models.PaginatedPulses{}, err
+	}
+
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+
+	results, total, err := s.repo.ListPulses(qCtx, limit, offset)
+	if err != nil {
+		return models.PaginatedPulses{}, err
+	}
+	if results == nil {
+		results = make([]models.PulseRecord, 0)
+	}
+
+	return models.PaginatedPulses{
+		Results: results,
+		Total:   total,
+		Limit:   limit,
+		Offset:  offset,
+	}, nil
+}
+
+// GetPulse returns a single pulse by ID or repository.ErrNotFound.
+func (s *PulseQueryService) GetPulse(ctx context.Context, id string) (models.PulseRecord, error) {
+	if s == nil || s.repo == nil {
+		return models.PulseRecord{}, errors.New("query service repository is nil")
+	}
+	trimmedID := strings.TrimSpace(id)
+	if trimmedID == "" {
+		return models.PulseRecord{}, fmt.Errorf("%w: pulse id must not be empty", ErrInvalidInput)
+	}
+
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+
+	return s.repo.GetPulseByID(qCtx, trimmedID)
+}
+
+// ListPulseIndicators returns paginated active indicators for pulseID.
+func (s *PulseQueryService) ListPulseIndicators(ctx context.Context, pulseID string, limit, offset int) (models.PaginatedIndicators, error) {
+	if s == nil || s.repo == nil {
+		return models.PaginatedIndicators{}, errors.New("query service repository is nil")
+	}
+	trimmedID := strings.TrimSpace(pulseID)
+	if trimmedID == "" {
+		return models.PaginatedIndicators{}, fmt.Errorf("%w: pulse id must not be empty", ErrInvalidInput)
+	}
+	if err := validatePagination(limit, offset); err != nil {
+		return models.PaginatedIndicators{}, err
+	}
+
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+
+	results, total, err := s.repo.ListPulseIndicators(qCtx, trimmedID, limit, offset)
+	if err != nil {
+		return models.PaginatedIndicators{}, err
+	}
+	if results == nil {
+		results = make([]models.IndicatorRecord, 0)
+	}
+
+	return models.PaginatedIndicators{
+		PulseID: trimmedID,
+		Results: results,
+		Total:   total,
+		Limit:   limit,
+		Offset:  offset,
+	}, nil
+}
+
+// LookupIndicator performs an exact match on non-deleted indicators and returns related pulses.
+func (s *PulseQueryService) LookupIndicator(ctx context.Context, value string, limit, offset int) (models.IndicatorLookupResponse, error) {
+	if s == nil || s.repo == nil {
+		return models.IndicatorLookupResponse{}, errors.New("query service repository is nil")
+	}
+	if strings.TrimSpace(value) == "" {
+		return models.IndicatorLookupResponse{}, fmt.Errorf("%w: query parameter 'value' is required", ErrInvalidInput)
+	}
+	if err := validatePagination(limit, offset); err != nil {
+		return models.IndicatorLookupResponse{}, err
+	}
+
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+
+	results, total, err := s.repo.FindPulsesByIndicatorValue(qCtx, value, limit, offset)
+	if err != nil {
+		return models.IndicatorLookupResponse{}, err
+	}
+	if results == nil {
+		results = make([]models.IndicatorPulseMatch, 0)
+	}
+
+	return models.IndicatorLookupResponse{
+		Value:   value,
+		Results: results,
+		Total:   total,
+		Limit:   limit,
+		Offset:  offset,
+	}, nil
+}
+
+func (s *PulseQueryService) withQueryTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(ctx, s.queryTimeout)
+}
+
+func validatePagination(limit, offset int) error {
+	if limit < 1 || limit > MaxQueryLimit {
+		return fmt.Errorf("%w: limit must be between 1 and %d", ErrInvalidInput, MaxQueryLimit)
+	}
+	if offset < 0 {
+		return fmt.Errorf("%w: offset must be >= 0", ErrInvalidInput)
+	}
+	return nil
+}

@@ -142,3 +142,70 @@ func TestLoad_ValidationErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadServerConfig_DefaultsAndOverrides(t *testing.T) {
+	t.Setenv("SERVER_ADDR", "")
+	t.Setenv("SERVER_READ_TIMEOUT", "")
+	t.Setenv("SERVER_WRITE_TIMEOUT", "")
+	t.Setenv("SERVER_IDLE_TIMEOUT", "")
+	t.Setenv("SERVER_SHUTDOWN_TIMEOUT", "")
+	t.Setenv("SERVER_QUERY_TIMEOUT", "")
+
+	cfg, err := LoadServerConfig()
+	if err != nil {
+		t.Fatalf("expected nil error on defaults, got %v", err)
+	}
+	if cfg.ListenAddr != DefaultServerAddr {
+		t.Fatalf("expected default ListenAddr %q, got %q", DefaultServerAddr, cfg.ListenAddr)
+	}
+	if cfg.QueryTimeout >= cfg.WriteTimeout {
+		t.Fatalf("expected default QueryTimeout (%s) < WriteTimeout (%s)", cfg.QueryTimeout, cfg.WriteTimeout)
+	}
+
+	t.Setenv("SERVER_ADDR", "0.0.0.0:9090")
+	t.Setenv("SERVER_READ_TIMEOUT", "5s")
+	t.Setenv("SERVER_WRITE_TIMEOUT", "20s")
+	t.Setenv("SERVER_IDLE_TIMEOUT", "90s")
+	t.Setenv("SERVER_SHUTDOWN_TIMEOUT", "12s")
+	t.Setenv("SERVER_QUERY_TIMEOUT", "8s")
+
+	cfg2, err := LoadServerConfig()
+	if err != nil {
+		t.Fatalf("expected nil error on valid overrides, got %v", err)
+	}
+	if cfg2.ListenAddr != "0.0.0.0:9090" || cfg2.QueryTimeout != 8*time.Second || cfg2.WriteTimeout != 20*time.Second {
+		t.Fatalf("unexpected overrides: %+v", cfg2)
+	}
+}
+
+func TestLoadServerConfig_ValidationErrors(t *testing.T) {
+	tests := []struct {
+		name         string
+		addr         string
+		writeTimeout string
+		queryTimeout string
+		readTimeout  string
+	}{
+		{name: "invalid addr", addr: "not-host-port"},
+		{name: "invalid read timeout", readTimeout: "bad"},
+		{name: "zero write timeout", writeTimeout: "0s"},
+		{name: "zero query timeout", queryTimeout: "0s"},
+		{name: "query timeout equal to write timeout", writeTimeout: "10s", queryTimeout: "10s"},
+		{name: "query timeout greater than write timeout", writeTimeout: "10s", queryTimeout: "15s"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SERVER_ADDR", tc.addr)
+			t.Setenv("SERVER_READ_TIMEOUT", tc.readTimeout)
+			t.Setenv("SERVER_WRITE_TIMEOUT", tc.writeTimeout)
+			t.Setenv("SERVER_IDLE_TIMEOUT", "")
+			t.Setenv("SERVER_SHUTDOWN_TIMEOUT", "")
+			t.Setenv("SERVER_QUERY_TIMEOUT", tc.queryTimeout)
+
+			if _, err := LoadServerConfig(); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}

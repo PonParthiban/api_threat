@@ -1,0 +1,256 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"alienvault-collector/internal/models"
+	"alienvault-collector/internal/repository"
+)
+
+type fakeQueryService struct {
+	healthErr           error
+	listPulsesFn        func(ctx context.Context, limit, offset int) (models.PaginatedPulses, error)
+	getPulseFn          func(ctx context.Context, id string) (models.PulseRecord, error)
+	listIndicatorsFn    func(ctx context.Context, pulseID string, limit, offset int) (models.PaginatedIndicators, error)
+	lookupIndicatorFn   func(ctx context.Context, value string, limit, offset int) (models.IndicatorLookupResponse, error)
+	capturedLimitOffset [2]int
+	capturedLookupValue string
+}
+
+func (f *fakeQueryService) HealthCheck(ctx context.Context) error {
+	return f.healthErr
+}
+
+func (f *fakeQueryService) ListPulses(ctx context.Context, limit, offset int) (models.PaginatedPulses, error) {
+	f.capturedLimitOffset = [2]int{limit, offset}
+	if f.listPulsesFn != nil {
+		return f.listPulsesFn(ctx, limit, offset)
+	}
+	return models.PaginatedPulses{Results: []models.PulseRecord{}, Total: 0, Limit: limit, Offset: offset}, nil
+}
+
+func (f *fakeQueryService) GetPulse(ctx context.Context, id string) (models.PulseRecord, error) {
+	if f.getPulseFn != nil {
+		return f.getPulseFn(ctx, id)
+	}
+	return models.PulseRecord{}, repository.ErrNotFound
+}
+
+func (f *fakeQueryService) ListPulseIndicators(ctx context.Context, pulseID string, limit, offset int) (models.PaginatedIndicators, error) {
+	f.capturedLimitOffset = [2]int{limit, offset}
+	if f.listIndicatorsFn != nil {
+		return f.listIndicatorsFn(ctx, pulseID, limit, offset)
+	}
+	return models.PaginatedIndicators{}, repository.ErrNotFound
+}
+
+func (f *fakeQueryService) LookupIndicator(ctx context.Context, value string, limit, offset int) (models.IndicatorLookupResponse, error) {
+	f.capturedLookupValue = value
+	f.capturedLimitOffset = [2]int{limit, offset}
+	if f.lookupIndicatorFn != nil {
+		return f.lookupIndicatorFn(ctx, value, limit, offset)
+	}
+	return models.IndicatorLookupResponse{Value: value, Results: []models.IndicatorPulseMatch{}, Total: 0, Limit: limit, Offset: offset}, nil
+}
+
+func TestHandler_Health(t *testing.T) {
+	svc := &fakeQueryService{}
+	router := NewRouter(svc)
+
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"status":"ok"`) {
+		t.Fatalf("unexpected health body: %s", rec.Body.String())
+	}
+
+	// Unreachable database must return 503 and hide raw DB error details.
+	svc.healthErr = errors.New(`pq: password authentication failed for user "secret_user"`)
+	req2 := httptest.NewRequest(http.MethodGet, "/health", nil)
+	rec2 := httptest.NewRecorder()
+	router.ServeHTTP(rec2, req2)
+
+	if rec2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when DB unreachable, got %d (%s)", rec2.Code, rec2.Body.String())
+	}
+	if strings.Contains(rec2.Body.String(), "secret_user") || strings.Contains(rec2.Body.String(), "password") {
+		t.Fatalf("health response leaked DB error details: %s", rec2.Body.String())
+	}
+}
+
+func TestHandler_ListPulses_PaginationAndEmptySlice(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	svc := &fakeQueryService{
+		listPulsesFn: func(ctx context.Context, limit, offset int) (models.PaginatedPulses, error) {
+			return models.PaginatedPulses{
+				Results: []models.PulseRecord{
+					{ID: "p1", Name: "Pulse 1", Modified: &now, IndicatorCount: 3},
+				},
+				Total:  1,
+				Limit:  limit,
+				Offset: offset,
+			}, nil
+		},
+	}
+	router := NewRouter(svc)
+
+	// Default limit=20, offset=0.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/pulses", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if svc.capturedLimitOffset != [2]int{20, 0} {
+		t.Fatalf("expected default (20, 0), got %v", svc.capturedLimitOffset)
+	}
+
+	var decoded models.PaginatedPulses
+	if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if decoded.Total != 1 || decoded.Limit != 20 || decoded.Offset != 0 || len(decoded.Results) != 1 {
+		t.Fatalf("unexpected decoded response: %+v", decoded)
+	}
+
+	// Empty results serialize as [] and not null.
+	svc.listPulsesFn = nil
+	reqEmpty := httptest.NewRequest(http.MethodGet, "/api/v1/pulses?limit=5&offset=10", nil)
+	recEmpty := httptest.NewRecorder()
+	router.ServeHTTP(recEmpty, reqEmpty)
+	if recEmpty.Code != http.StatusOK {
+		t.Fatalf("expected 200 on empty page, got %d", recEmpty.Code)
+	}
+	if !strings.Contains(recEmpty.Body.String(), `"results":[]`) {
+		t.Fatalf("expected empty results as [], got %s", recEmpty.Body.String())
+	}
+}
+
+func TestHandler_ValidationAndErrors(t *testing.T) {
+	svc := &fakeQueryService{}
+	router := NewRouter(svc)
+
+	badURLs := []string{
+		"/api/v1/pulses?limit=0",
+		"/api/v1/pulses?limit=101",
+		"/api/v1/pulses?limit=abc",
+		"/api/v1/pulses?offset=-1",
+		"/api/v1/pulses?offset=xyz",
+		"/api/v1/pulses?unknown=1",
+		"/api/v1/pulses/p1?foo=bar",
+		"/api/v1/pulses/p1/indicators?limit=105",
+		"/api/v1/pulses/p1/indicators?bad=1",
+		"/api/v1/indicators",
+		"/api/v1/indicators?value=",
+		"/api/v1/indicators?value=1.1.1.1&extra=2",
+		"/health?check=1",
+	}
+
+	for _, u := range badURLs {
+		req := httptest.NewRequest(http.MethodGet, u, nil)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s: expected 400, got %d (%s)", u, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"code":"bad_request"`) {
+			t.Fatalf("GET %s: expected bad_request JSON envelope, got %s", u, rec.Body.String())
+		}
+	}
+
+	// 404 on missing pulse and missing pulse indicators.
+	for _, u := range []string{"/api/v1/pulses/missing", "/api/v1/pulses/missing/indicators", "/api/v1/nope"} {
+		req := httptest.NewRequest(http.MethodGet, u, nil)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s: expected 404, got %d (%s)", u, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"code":"not_found"`) {
+			t.Fatalf("GET %s: expected not_found JSON envelope, got %s", u, rec.Body.String())
+		}
+	}
+
+	// 500 hides database errors.
+	svc.getPulseFn = func(ctx context.Context, id string) (models.PulseRecord, error) {
+		return models.PulseRecord{}, errors.New(`ERROR: relation "secret_table" does not exist (SQLSTATE 42P01)`)
+	}
+	req500 := httptest.NewRequest(http.MethodGet, "/api/v1/pulses/p1", nil)
+	rec500 := httptest.NewRecorder()
+	router.ServeHTTP(rec500, req500)
+	if rec500.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d", rec500.Code)
+	}
+	if strings.Contains(rec500.Body.String(), "secret_table") || strings.Contains(rec500.Body.String(), "SQLSTATE") {
+		t.Fatalf("500 response leaked database error: %s", rec500.Body.String())
+	}
+
+	// Write methods rejected cleanly (read-only API).
+	reqPost := httptest.NewRequest(http.MethodPost, "/api/v1/pulses", nil)
+	recPost := httptest.NewRecorder()
+	router.ServeHTTP(recPost, reqPost)
+	if recPost.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /api/v1/pulses, got %d", recPost.Code)
+	}
+}
+
+func TestHandler_GetPulseIndicatorsAndLookupSuccess(t *testing.T) {
+	svc := &fakeQueryService{
+		getPulseFn: func(ctx context.Context, id string) (models.PulseRecord, error) {
+			return models.PulseRecord{ID: id, Name: "Test Pulse", IndicatorCount: 2}, nil
+		},
+		listIndicatorsFn: func(ctx context.Context, pulseID string, limit, offset int) (models.PaginatedIndicators, error) {
+			return models.PaginatedIndicators{
+				PulseID: pulseID,
+				Results: []models.IndicatorRecord{{ID: 1, PulseID: pulseID, Indicator: "192.0.2.1", Type: "IPv4", IsActive: true}},
+				Total:   2,
+				Limit:   limit,
+				Offset:  offset,
+			}, nil
+		},
+		lookupIndicatorFn: func(ctx context.Context, value string, limit, offset int) (models.IndicatorLookupResponse, error) {
+			return models.IndicatorLookupResponse{
+				Value: value,
+				Results: []models.IndicatorPulseMatch{
+					{
+						Indicator: models.IndicatorRecord{ID: 1, PulseID: "p1", Indicator: value},
+						Pulse:     models.PulseRecord{ID: "p1", Name: "Test Pulse"},
+					},
+				},
+				Total:  1,
+				Limit:  limit,
+				Offset: offset,
+			}, nil
+		},
+	}
+	router := NewRouter(svc)
+
+	recPulse := httptest.NewRecorder()
+	router.ServeHTTP(recPulse, httptest.NewRequest(http.MethodGet, "/api/v1/pulses/p1", nil))
+	if recPulse.Code != http.StatusOK || !strings.Contains(recPulse.Body.String(), `"id":"p1"`) {
+		t.Fatalf("unexpected get pulse response: %d %s", recPulse.Code, recPulse.Body.String())
+	}
+
+	recInds := httptest.NewRecorder()
+	router.ServeHTTP(recInds, httptest.NewRequest(http.MethodGet, "/api/v1/pulses/p1/indicators?limit=1&offset=1", nil))
+	if recInds.Code != http.StatusOK || !strings.Contains(recInds.Body.String(), `"total":2,"limit":1,"offset":1`) {
+		t.Fatalf("unexpected list indicators response: %d %s", recInds.Code, recInds.Body.String())
+	}
+
+	recLookup := httptest.NewRecorder()
+	router.ServeHTTP(recLookup, httptest.NewRequest(http.MethodGet, "/api/v1/indicators?value=192.0.2.1", nil))
+	if recLookup.Code != http.StatusOK || svc.capturedLookupValue != "192.0.2.1" || !strings.Contains(recLookup.Body.String(), `"total":1`) {
+		t.Fatalf("unexpected lookup response: %d %s", recLookup.Code, recLookup.Body.String())
+	}
+}
