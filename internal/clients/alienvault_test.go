@@ -379,3 +379,36 @@ func TestGetPulsesPage_CrossOriginRedirectBlocked(t *testing.T) {
 		t.Fatalf("redirect error must not retry: expected 1 attempt, got %d", got)
 	}
 }
+
+func TestGetPulsesPageSince_AppendsModifiedSinceOnlyOnInitialPage(t *testing.T) {
+	var captured []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captured = append(captured, r.URL.RequestURI())
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"count":0,"next":null,"results":[]}`))
+	}))
+	defer srv.Close()
+
+	client := NewAlienVaultClient("test-key")
+	client.BaseURL = srv.URL
+	client.PageLimit = 15
+
+	since := time.Date(2026, 12, 16, 10, 0, 0, 0, time.FixedZone("IST", 5*3600+30*60))
+	if _, err := client.GetPulsesPageSince(context.Background(), "", &since); err != nil {
+		t.Fatalf("initial GetPulsesPageSince failed: %v", err)
+	}
+	if _, err := client.GetPulsesPageSince(context.Background(), "/pulses/subscribed?limit=15&page=2", &since); err != nil {
+		t.Fatalf("next page GetPulsesPageSince failed: %v", err)
+	}
+
+	if len(captured) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(captured))
+	}
+	wantFirst := "/pulses/subscribed?limit=15&modified_since=2026-12-16T04%3A30%3A00Z"
+	if captured[0] != wantFirst {
+		t.Fatalf("first URI = %q, want %q", captured[0], wantFirst)
+	}
+	if captured[1] != "/pulses/subscribed?limit=15&page=2" {
+		t.Fatalf("second URI = %q, expected unchanged next path", captured[1])
+	}
+}

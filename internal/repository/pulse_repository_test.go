@@ -219,14 +219,14 @@ func TestSavePulseWithResult_UnchangedSkipsIndicators(t *testing.T) {
 	}
 }
 
-func TestSavePulseWithResult_UpdatedPrunesRemovedIndicators(t *testing.T) {
+func TestSavePulseWithResult_UpdatedSoftDeleteOptIn(t *testing.T) {
 	tx := &fakeTx{
 		queryRowFn: func(ctx context.Context, sql string, args ...any) pgx.Row {
 			return fakeRow{inserted: false}
 		},
 		execFn: func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-			if strings.Contains(sql, "DELETE FROM indicators") {
-				return pgconn.NewCommandTag("DELETE 3"), nil
+			if strings.Contains(sql, "SET removed_at = NOW()") {
+				return pgconn.NewCommandTag("UPDATE 3"), nil
 			}
 			return pgconn.CommandTag{}, nil
 		},
@@ -234,6 +234,21 @@ func TestSavePulseWithResult_UpdatedPrunesRemovedIndicators(t *testing.T) {
 	pool := &fakeTxBeginner{tx: tx}
 	repo := NewPulseRepository(pool)
 
+	// Default (SoftDeleteRemovedIndicators=false) leaves missing indicators untouched.
+	resDefault, err := repo.SavePulseWithResult(context.Background(), samplePulse())
+	if err != nil {
+		t.Fatalf("expected nil error, got %v", err)
+	}
+	if resDefault.Outcome != PulseUpdated || resDefault.IndicatorsProcessed != 2 || resDefault.IndicatorsPruned != 0 {
+		t.Fatalf("unexpected default result: %+v", resDefault)
+	}
+	if len(tx.execCalls) != 2 {
+		t.Fatalf("expected only 2 indicator upserts when soft delete is disabled, got %d", len(tx.execCalls))
+	}
+
+	// Enabling SoftDeleteRemovedIndicators soft-deletes missing indicators instead of hard-deleting.
+	tx.execCalls = nil
+	repo.SoftDeleteRemovedIndicators = true
 	res, err := repo.SavePulseWithResult(context.Background(), samplePulse())
 	if err != nil {
 		t.Fatalf("expected nil error, got %v", err)
@@ -242,21 +257,38 @@ func TestSavePulseWithResult_UpdatedPrunesRemovedIndicators(t *testing.T) {
 		t.Fatalf("unexpected result: %+v", res)
 	}
 	if len(tx.execCalls) != 3 {
-		t.Fatalf("expected 2 indicator upserts + 1 prune delete, got %d", len(tx.execCalls))
+		t.Fatalf("expected 2 indicator upserts + 1 soft-delete update, got %d", len(tx.execCalls))
 	}
-	if !strings.Contains(tx.execCalls[2].sql, "DELETE FROM indicators") {
-		t.Fatalf("expected final Exec to prune removed indicators, got %s", tx.execCalls[2].sql)
+	if !strings.Contains(tx.execCalls[2].sql, "UPDATE indicators SET removed_at = NOW()") {
+		t.Fatalf("expected final Exec to soft-delete removed indicators, got %s", tx.execCalls[2].sql)
+	}
+	if strings.Contains(tx.execCalls[2].sql, "DELETE") {
+		t.Fatalf("must not hard-delete indicators, got %s", tx.execCalls[2].sql)
 	}
 
-	// Updating to zero indicators deletes all indicators for the pulse.
+	// Updating to zero indicators soft-deletes all active indicators for the pulse.
 	tx.execCalls = nil
 	emptyPulse := samplePulse()
 	emptyPulse.Indicators = nil
 	if _, err := repo.SavePulseWithResult(context.Background(), emptyPulse); err != nil {
 		t.Fatalf("expected nil error on empty updated indicators, got %v", err)
 	}
-	if len(tx.execCalls) != 1 || !strings.Contains(tx.execCalls[0].sql, "DELETE FROM indicators WHERE pulse_id = $1") {
-		t.Fatalf("expected full delete for empty updated indicators, got %+v", tx.execCalls)
+	if len(tx.execCalls) != 1 || !strings.Contains(tx.execCalls[0].sql, "UPDATE indicators SET removed_at = NOW(), is_active = false WHERE pulse_id = $1 AND removed_at IS NULL") {
+		t.Fatalf("expected soft-delete update for empty updated indicators, got %+v", tx.execCalls)
+	}
+}
+
+func TestComputeIndicatorsHash_ModeAndOrder(t *testing.T) {
+	inds := samplePulse().Indicators
+	hFalse := computeIndicatorsHash(inds, false)
+	hTrue := computeIndicatorsHash(inds, true)
+	if hFalse == hTrue {
+		t.Fatal("expected different indicators hash when SoftDeleteRemovedIndicators flips")
+	}
+
+	reordered := []models.Indicator{inds[1], inds[0]}
+	if got := computeIndicatorsHash(reordered, false); got != hFalse {
+		t.Fatal("expected order-independent hash for identical deduplicated indicators")
 	}
 }
 

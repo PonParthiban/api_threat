@@ -8,22 +8,32 @@ import (
 	"log"
 	"strings"
 	"testing"
+	"time"
 
 	"alienvault-collector/internal/models"
 	"alienvault-collector/internal/repository"
 )
 
 type fakePulseClient struct {
-	pages map[string][]byte
-	errs  map[string]error
-	calls []string
+	pages         map[string][]byte
+	errs          map[string]error
+	calls         []string
+	modifiedSince []*time.Time
+	lastDeadline  time.Time
+	hasDeadline   bool
 }
 
 func (f *fakePulseClient) GetPulsesPage(ctx context.Context, pageURL string) ([]byte, error) {
+	return f.GetPulsesPageSince(ctx, pageURL, nil)
+}
+
+func (f *fakePulseClient) GetPulsesPageSince(ctx context.Context, pageURL string, modifiedSince *time.Time) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	f.lastDeadline, f.hasDeadline = ctx.Deadline()
 	f.calls = append(f.calls, pageURL)
+	f.modifiedSince = append(f.modifiedSince, modifiedSince)
 	if err, ok := f.errs[pageURL]; ok {
 		return nil, err
 	}
@@ -357,4 +367,152 @@ func (r *outcomeSequenceRepo) SavePulseWithResult(ctx context.Context, pulse mod
 		r.idx++
 	}
 	return res, nil
+}
+
+type fakeCheckpointRepo struct {
+	cp        *repository.Checkpoint
+	saveCalls int
+}
+
+func (f *fakeCheckpointRepo) GetCheckpoint(ctx context.Context, source string) (*repository.Checkpoint, error) {
+	if f.cp == nil {
+		return nil, nil
+	}
+	cpCopy := *f.cp
+	return &cpCopy, nil
+}
+
+func (f *fakeCheckpointRepo) SaveCheckpoint(ctx context.Context, cp repository.Checkpoint) error {
+	f.saveCalls++
+	cpCopy := cp
+	f.cp = &cpCopy
+	return nil
+}
+
+func TestCollectPulses_InRunDeduplicationDetectsIndicatorChangeWithSameModified(t *testing.T) {
+	page2 := "https://otx.alienvault.com/api/v1/pulses/subscribed?page=2"
+	client := &fakePulseClient{
+		pages: map[string][]byte{
+			"": mustMarshalPage(t, 2, strPtr(page2),
+				models.Pulse{ID: "p1", Name: "P1", Modified: "2026-01-02T00:00:00Z", Indicators: []models.Indicator{{ID: 1, Indicator: "1.1.1.1", IsActive: 1}}},
+			),
+			page2: mustMarshalPage(t, 2, nil,
+				// Same modified & metadata, but indicator changed -> must NOT be skipped in-run.
+				models.Pulse{ID: "p1", Name: "P1", Modified: "2026-01-02T00:00:00Z", Indicators: []models.Indicator{{ID: 1, Indicator: "1.1.1.1", IsActive: 0}}},
+			),
+		},
+	}
+	repo := &fakePulseRepo{}
+	svc := NewPulseService(client, repo)
+
+	summary, err := svc.CollectPulses(context.Background(), CollectOptions{})
+	if err != nil {
+		t.Fatalf("CollectPulses failed: %v", err)
+	}
+	if summary.PulsesDeduplicated != 0 || len(repo.saved) != 2 {
+		t.Fatalf("expected changed indicators with same modified to reach repo, got dedup=%d saved=%v", summary.PulsesDeduplicated, repo.saved)
+	}
+}
+
+func TestCollectWithCheckpoint_LifecycleAndGuards(t *testing.T) {
+	client := &fakePulseClient{
+		pages: map[string][]byte{
+			"": mustMarshalPage(t, 1, nil, models.Pulse{ID: "p1", Modified: "2026-12-16T07:00:00Z"}),
+		},
+	}
+	repo := &fakePulseRepo{}
+	cpRepo := &fakeCheckpointRepo{}
+	svc := NewPulseService(client, repo)
+
+	// 1. Initial full run (no checkpoint): uses InitialRunTimeout, ModifiedSince == nil, saves checkpoint.
+	summary1, err := svc.CollectWithCheckpoint(context.Background(), cpRepo, CheckpointCollectOptions{
+		Overlap:           5 * time.Minute,
+		InitialRunTimeout: 20 * time.Minute,
+		RunTimeout:        2 * time.Minute,
+		SoftDeleteEnabled: false,
+	})
+	if err != nil {
+		t.Fatalf("initial CollectWithCheckpoint failed: %v", err)
+	}
+	if !summary1.CheckpointUpdated || cpRepo.saveCalls != 1 || cpRepo.cp == nil {
+		t.Fatalf("expected checkpoint saved after initial run, summary=%+v cp=%+v", summary1, cpRepo.cp)
+	}
+	if client.modifiedSince[0] != nil {
+		t.Fatalf("expected nil modifiedSince on initial run, got %v", client.modifiedSince[0])
+	}
+	if !client.hasDeadline || time.Until(client.lastDeadline) < 15*time.Minute {
+		t.Fatalf("expected InitialRunTimeout (~20m) on initial run, got deadline=%v", client.lastDeadline)
+	}
+
+	// 2. Subsequent incremental run: queries with cp - overlap and uses RunTimeout.
+	savedCPTime := cpRepo.cp.LastModifiedSince
+	summary2, err := svc.CollectWithCheckpoint(context.Background(), cpRepo, CheckpointCollectOptions{
+		Overlap:           5 * time.Minute,
+		InitialRunTimeout: 20 * time.Minute,
+		RunTimeout:        2 * time.Minute,
+		SoftDeleteEnabled: false,
+	})
+	if err != nil {
+		t.Fatalf("incremental CollectWithCheckpoint failed: %v", err)
+	}
+	if !summary2.CheckpointUpdated || cpRepo.saveCalls != 2 {
+		t.Fatalf("expected checkpoint updated on incremental run, summary=%+v saveCalls=%d", summary2, cpRepo.saveCalls)
+	}
+	wantSince := savedCPTime.Add(-5 * time.Minute)
+	if client.modifiedSince[1] == nil || !client.modifiedSince[1].Equal(wantSince) {
+		t.Fatalf("expected modifiedSince=%v, got %v", wantSince, client.modifiedSince[1])
+	}
+	if time.Until(client.lastDeadline) > 3*time.Minute {
+		t.Fatalf("expected RunTimeout (~2m) on incremental run, got deadline=%v", client.lastDeadline)
+	}
+
+	// 3. Enabling SoftDeleteEnabled after previous checkpoint triggers a full backfill (ModifiedSince == nil).
+	summary3, err := svc.CollectWithCheckpoint(context.Background(), cpRepo, CheckpointCollectOptions{
+		Overlap:           5 * time.Minute,
+		InitialRunTimeout: 20 * time.Minute,
+		RunTimeout:        2 * time.Minute,
+		SoftDeleteEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("soft-delete transition CollectWithCheckpoint failed: %v", err)
+	}
+	if !summary3.CheckpointUpdated || !cpRepo.cp.SoftDeleteEnabled {
+		t.Fatalf("expected checkpoint updated with SoftDeleteEnabled=true, cp=%+v", cpRepo.cp)
+	}
+	if client.modifiedSince[2] != nil {
+		t.Fatalf("expected nil modifiedSince during soft-delete transition full run, got %v", client.modifiedSince[2])
+	}
+
+	// 4. Capped run (StoppedEarly) must NOT advance checkpoint.
+	page2 := "https://otx.alienvault.com/api/v1/pulses/subscribed?page=2"
+	clientCapped := &fakePulseClient{
+		pages: map[string][]byte{
+			"": mustMarshalPage(t, 2, strPtr(page2), models.Pulse{ID: "p1"}),
+		},
+	}
+	svcCapped := NewPulseService(clientCapped, repo)
+	prevSaves := cpRepo.saveCalls
+	summaryCapped, err := svcCapped.CollectWithCheckpoint(context.Background(), cpRepo, CheckpointCollectOptions{
+		SoftDeleteEnabled: true,
+		CollectOptions:    CollectOptions{MaxPages: 1},
+	})
+	if err != nil {
+		t.Fatalf("expected nil error on MaxPages stop, got %v", err)
+	}
+	if !summaryCapped.StoppedEarly || summaryCapped.CheckpointUpdated || cpRepo.saveCalls != prevSaves {
+		t.Fatalf("capped run must not advance checkpoint: summary=%+v saveCalls=%d", summaryCapped, cpRepo.saveCalls)
+	}
+
+	// 5. Partial pulse save failure must NOT advance checkpoint.
+	repoFail := &fakePulseRepo{fail: map[string]error{"p1": errors.New("db error")}}
+	svcFail := NewPulseService(client, repoFail)
+	summaryFail, err := svcFail.CollectWithCheckpoint(context.Background(), cpRepo, CheckpointCollectOptions{
+		SoftDeleteEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("expected nil collectErr with pulse-level failure, got %v", err)
+	}
+	if summaryFail.PulsesFailed != 1 || summaryFail.CheckpointUpdated || cpRepo.saveCalls != prevSaves {
+		t.Fatalf("run with failed pulse must not advance checkpoint: summary=%+v saveCalls=%d", summaryFail, cpRepo.saveCalls)
+	}
 }

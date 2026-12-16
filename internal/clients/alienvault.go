@@ -66,6 +66,12 @@ func (c *AlienVaultClient) GetPulses() ([]byte, error) {
 // 429, 5xx, and transient network errors. Each attempt uses RequestTimeout while
 // backoff waits respect the parent ctx.
 func (c *AlienVaultClient) GetPulsesPage(ctx context.Context, pageURL string) ([]byte, error) {
+	return c.GetPulsesPageSince(ctx, pageURL, nil)
+}
+
+// GetPulsesPageSince behaves like GetPulsesPage and, when pageURL is empty and
+// modifiedSince is non-nil, adds the modified_since query parameter.
+func (c *AlienVaultClient) GetPulsesPageSince(ctx context.Context, pageURL string, modifiedSince *time.Time) ([]byte, error) {
 	if c == nil {
 		return nil, errors.New("alienvault client is nil")
 	}
@@ -76,7 +82,7 @@ func (c *AlienVaultClient) GetPulsesPage(ctx context.Context, pageURL string) ([
 		ctx = context.Background()
 	}
 
-	targetURL, err := c.resolvePageURL(pageURL)
+	targetURL, err := c.resolvePageURL(pageURL, modifiedSince)
 	if err != nil {
 		return nil, err
 	}
@@ -241,7 +247,7 @@ func (c *AlienVaultClient) parsedBaseURL() (*url.URL, error) {
 	return parsedBase, nil
 }
 
-func (c *AlienVaultClient) resolvePageURL(pageURL string) (string, error) {
+func (c *AlienVaultClient) resolvePageURL(pageURL string, modifiedSince *time.Time) (string, error) {
 	parsedBase, err := c.parsedBaseURL()
 	if err != nil {
 		return "", err
@@ -252,7 +258,12 @@ func (c *AlienVaultClient) resolvePageURL(pageURL string) (string, error) {
 		if limit <= 0 {
 			limit = defaultPageLimit
 		}
-		return strings.TrimRight(parsedBase.String(), "/") + "/pulses/subscribed?limit=" + strconv.Itoa(limit), nil
+		q := url.Values{}
+		q.Set("limit", strconv.Itoa(limit))
+		if modifiedSince != nil && !modifiedSince.IsZero() {
+			q.Set("modified_since", modifiedSince.UTC().Format(time.RFC3339))
+		}
+		return strings.TrimRight(parsedBase.String(), "/") + "/pulses/subscribed?" + q.Encode(), nil
 	}
 
 	parsedPage, err := url.Parse(pageURL)

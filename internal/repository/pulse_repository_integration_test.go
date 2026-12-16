@@ -53,12 +53,15 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 func ensureTestSchema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 	t.Helper()
 
-	var pulsesReg, indicatorsReg *string
-	err := pool.QueryRow(ctx, `SELECT to_regclass('public.pulses')::text, to_regclass('public.indicators')::text`).Scan(&pulsesReg, &indicatorsReg)
+	var pulsesReg, indicatorsReg, cpReg *string
+	err := pool.QueryRow(
+		ctx,
+		`SELECT to_regclass('public.pulses')::text, to_regclass('public.indicators')::text, to_regclass('public.collector_checkpoints')::text`,
+	).Scan(&pulsesReg, &indicatorsReg, &cpReg)
 	if err != nil {
 		t.Fatalf("failed to inspect test schema: %v", err)
 	}
-	if pulsesReg != nil && indicatorsReg != nil {
+	if pulsesReg != nil && indicatorsReg != nil && cpReg != nil {
 		return
 	}
 
@@ -71,6 +74,7 @@ func ensureTestSchema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 			tlp text,
 			created timestamp with time zone,
 			modified timestamp with time zone,
+			indicators_hash text,
 			CONSTRAINT pulses_pkey PRIMARY KEY (id)
 		);
 
@@ -81,8 +85,17 @@ func ensureTestSchema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 			type text,
 			is_active boolean,
 			created timestamp with time zone,
+			removed_at timestamp with time zone,
 			CONSTRAINT indicators_pkey PRIMARY KEY (pulse_id, id),
 			CONSTRAINT indicators_pulse_id_fkey FOREIGN KEY (pulse_id) REFERENCES public.pulses(id) ON DELETE CASCADE
+		);
+
+		CREATE TABLE IF NOT EXISTS public.collector_checkpoints (
+			source text NOT NULL,
+			last_modified_since timestamp with time zone NOT NULL,
+			soft_delete_enabled boolean NOT NULL DEFAULT false,
+			updated_at timestamp with time zone NOT NULL DEFAULT NOW(),
+			CONSTRAINT collector_checkpoints_pkey PRIMARY KEY (source)
 		);
 	`
 
@@ -290,8 +303,8 @@ func TestIntegration_SavePulseWithResult_DeduplicatesAndUpdates(t *testing.T) {
 		t.Fatalf("expected PulseUnchanged for stale modified timestamp, got %+v", res3)
 	}
 
-	// 4. Newer pulse (modified = T3 > T2) updates pulse, updates indicator 301,
-	// deduplicates duplicate indicator 303 in-slice, and prunes removed indicator 302.
+	// 4. Newer pulse (modified = T3 > T2) with default SoftDeleteRemovedIndicators=false
+	// updates pulse, updates indicator 301, deduplicates indicator 303, and leaves missing 302 untouched.
 	updated := models.Pulse{
 		ID:          pulseID,
 		Name:        "Updated Pulse",
@@ -310,8 +323,36 @@ func TestIntegration_SavePulseWithResult_DeduplicatesAndUpdates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("updated SavePulseWithResult failed: %v", err)
 	}
-	if res4.Outcome != PulseUpdated || res4.IndicatorsProcessed != 2 || res4.IndicatorsPruned != 1 {
-		t.Fatalf("expected PulseUpdated (2 processed, 1 pruned), got %+v", res4)
+	if res4.Outcome != PulseUpdated || res4.IndicatorsProcessed != 2 || res4.IndicatorsPruned != 0 {
+		t.Fatalf("expected PulseUpdated (2 processed, 0 pruned with flag off), got %+v", res4)
+	}
+
+	var totalCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.indicators WHERE pulse_id = $1`, pulseID).Scan(&totalCount); err != nil {
+		t.Fatalf("failed to count indicators: %v", err)
+	}
+	if totalCount != 3 {
+		t.Fatalf("expected all 3 indicators preserved when soft delete is off, got %d", totalCount)
+	}
+
+	// 5. Turning SoftDeleteRemovedIndicators=true later re-processes the otherwise unchanged pulse
+	// and soft-deletes missing indicator 302 via removed_at (never hard-deleting it).
+	repo.SoftDeleteRemovedIndicators = true
+	res5, err := repo.SavePulseWithResult(ctx, updated)
+	if err != nil {
+		t.Fatalf("soft-delete SavePulseWithResult failed: %v", err)
+	}
+	if res5.Outcome != PulseUpdated || res5.IndicatorsPruned != 1 {
+		t.Fatalf("expected PulseUpdated with 1 soft-deleted indicator, got %+v", res5)
+	}
+
+	// Re-running with soft-delete still on and no changes is now PulseUnchanged.
+	res6, err := repo.SavePulseWithResult(ctx, updated)
+	if err != nil {
+		t.Fatalf("repeat soft-delete SavePulseWithResult failed: %v", err)
+	}
+	if res6.Outcome != PulseUnchanged {
+		t.Fatalf("expected PulseUnchanged on repeat run, got %+v", res6)
 	}
 
 	var gotName, gotTLP string
@@ -322,12 +363,46 @@ func TestIntegration_SavePulseWithResult_DeduplicatesAndUpdates(t *testing.T) {
 		t.Fatalf("unexpected updated pulse row: name=%q tlp=%q", gotName, gotTLP)
 	}
 
-	var count int
-	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.indicators WHERE pulse_id = $1`, pulseID).Scan(&count); err != nil {
-		t.Fatalf("failed to count indicators after update: %v", err)
+	// Total rows remain 3 (soft-deleted row kept), active non-removed rows = 2.
+	var activeCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.indicators WHERE pulse_id = $1 AND removed_at IS NULL`, pulseID).Scan(&activeCount); err != nil {
+		t.Fatalf("failed to count non-removed indicators: %v", err)
 	}
-	if count != 2 {
-		t.Fatalf("expected 2 remaining indicators after prune, got %d", count)
+	if activeCount != 2 {
+		t.Fatalf("expected 2 non-removed indicators, got %d", activeCount)
+	}
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.indicators WHERE pulse_id = $1`, pulseID).Scan(&totalCount); err != nil {
+		t.Fatalf("failed to count total indicators: %v", err)
+	}
+	if totalCount != 3 {
+		t.Fatalf("expected 3 total indicator rows (soft delete keeps history), got %d", totalCount)
+	}
+
+	var active302 bool
+	var removed302 *time.Time
+	if err := pool.QueryRow(ctx, `SELECT is_active, removed_at FROM public.indicators WHERE pulse_id = $1 AND id = 302`, pulseID).Scan(&active302, &removed302); err != nil {
+		t.Fatalf("failed to query soft-deleted indicator 302: %v", err)
+	}
+	if active302 || removed302 == nil {
+		t.Fatalf("expected indicator 302 soft-deleted (is_active=false, removed_at!=nil), got active=%v removed_at=%v", active302, removed302)
+	}
+
+	// 6. Re-adding previously soft-deleted indicator 302 clears removed_at = NULL.
+	updated.Indicators = append(updated.Indicators, models.Indicator{
+		ID: 302, Indicator: "remove-me.invalid", Type: "domain", IsActive: 1, Created: "2026-01-01T00:00:00Z",
+	})
+	res7, err := repo.SavePulseWithResult(ctx, updated)
+	if err != nil {
+		t.Fatalf("restore indicator SavePulseWithResult failed: %v", err)
+	}
+	if res7.Outcome != PulseUpdated {
+		t.Fatalf("expected PulseUpdated when re-adding indicator, got %+v", res7)
+	}
+	if err := pool.QueryRow(ctx, `SELECT is_active, removed_at FROM public.indicators WHERE pulse_id = $1 AND id = 302`, pulseID).Scan(&active302, &removed302); err != nil {
+		t.Fatalf("failed to query restored indicator 302: %v", err)
+	}
+	if !active302 || removed302 != nil {
+		t.Fatalf("expected indicator 302 restored (is_active=true, removed_at=nil), got active=%v removed_at=%v", active302, removed302)
 	}
 
 	var active301 bool
@@ -344,5 +419,122 @@ func TestIntegration_SavePulseWithResult_DeduplicatesAndUpdates(t *testing.T) {
 	}
 	if val303 != "final-303.invalid" {
 		t.Fatalf("expected deduplicated indicator 303 value 'final-303.invalid', got %q", val303)
+	}
+}
+
+func TestIntegration_SavePulseWithResult_NullModifiedAndIndicatorChange(t *testing.T) {
+	pool := openTestPool(t)
+	repo := NewPulseRepository(pool)
+
+	pulseID := fmt.Sprintf("test-pulse-nullmod-%d", time.Now().UnixNano())
+	cleanupTestPulse(t, pool, pulseID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	p := models.Pulse{
+		ID:         pulseID,
+		Name:       "Null Modified Pulse",
+		AuthorName: "bob",
+		TLP:        "green",
+		Created:    "2026-01-01T00:00:00Z",
+		Modified:   "", // stored as NULL
+		Indicators: []models.Indicator{
+			{ID: 401, Indicator: "198.51.100.10", Type: "IPv4", IsActive: 1, Created: "2026-01-01T00:00:00Z"},
+		},
+	}
+
+	res1, err := repo.SavePulseWithResult(ctx, p)
+	if err != nil {
+		t.Fatalf("first NULL-modified save failed: %v", err)
+	}
+	if res1.Outcome != PulseInserted {
+		t.Fatalf("expected PulseInserted, got %+v", res1)
+	}
+
+	// Repeat NULL-modified pulse must be PulseUnchanged (not rewritten every run).
+	res2, err := repo.SavePulseWithResult(ctx, p)
+	if err != nil {
+		t.Fatalf("second NULL-modified save failed: %v", err)
+	}
+	if res2.Outcome != PulseUnchanged {
+		t.Fatalf("expected PulseUnchanged for identical NULL modified pulse, got %+v", res2)
+	}
+
+	// Non-NULL modified upgrades NULL modified.
+	p.Modified = "2026-01-02T00:00:00Z"
+	res3, err := repo.SavePulseWithResult(ctx, p)
+	if err != nil {
+		t.Fatalf("upgrade NULL->non-NULL modified failed: %v", err)
+	}
+	if res3.Outcome != PulseUpdated {
+		t.Fatalf("expected PulseUpdated when modified becomes non-NULL, got %+v", res3)
+	}
+
+	// Indicator change with UNCHANGED modified must still trigger PulseUpdated via indicators_hash.
+	p.Indicators[0].IsActive = 0
+	res4, err := repo.SavePulseWithResult(ctx, p)
+	if err != nil {
+		t.Fatalf("indicator-change with unchanged modified failed: %v", err)
+	}
+	if res4.Outcome != PulseUpdated {
+		t.Fatalf("expected PulseUpdated when indicator changed with unchanged modified, got %+v", res4)
+	}
+
+	var active401 bool
+	if err := pool.QueryRow(ctx, `SELECT is_active FROM public.indicators WHERE pulse_id = $1 AND id = 401`, pulseID).Scan(&active401); err != nil {
+		t.Fatalf("query indicator 401 failed: %v", err)
+	}
+	if active401 {
+		t.Fatal("expected indicator 401 updated to is_active=false despite unchanged modified")
+	}
+}
+
+func TestIntegration_CheckpointRepository(t *testing.T) {
+	pool := openTestPool(t)
+	cpRepo := NewCheckpointRepository(pool)
+
+	source := fmt.Sprintf("test_source_%d", time.Now().UnixNano())
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = pool.Exec(ctx, `DELETE FROM public.collector_checkpoints WHERE source = $1`, source)
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	missing, err := cpRepo.GetCheckpoint(ctx, source)
+	if err != nil {
+		t.Fatalf("GetCheckpoint failed: %v", err)
+	}
+	if missing != nil {
+		t.Fatalf("expected nil checkpoint before first save, got %+v", missing)
+	}
+
+	t1 := time.Date(2026, 12, 16, 7, 0, 0, 0, time.UTC)
+	if err := cpRepo.SaveCheckpoint(ctx, Checkpoint{Source: source, LastModifiedSince: t1, SoftDeleteEnabled: false}); err != nil {
+		t.Fatalf("SaveCheckpoint initial failed: %v", err)
+	}
+
+	got1, err := cpRepo.GetCheckpoint(ctx, source)
+	if err != nil || got1 == nil {
+		t.Fatalf("GetCheckpoint after save failed: cp=%+v err=%v", got1, err)
+	}
+	if !got1.LastModifiedSince.Equal(t1) || got1.SoftDeleteEnabled {
+		t.Fatalf("unexpected checkpoint 1: %+v", got1)
+	}
+
+	t2 := t1.Add(15 * time.Minute)
+	if err := cpRepo.SaveCheckpoint(ctx, Checkpoint{Source: source, LastModifiedSince: t2, SoftDeleteEnabled: true}); err != nil {
+		t.Fatalf("SaveCheckpoint update failed: %v", err)
+	}
+
+	got2, err := NewCheckpointRepository(pool).GetCheckpoint(ctx, source)
+	if err != nil || got2 == nil {
+		t.Fatalf("GetCheckpoint from new repo instance failed: cp=%+v err=%v", got2, err)
+	}
+	if !got2.LastModifiedSince.Equal(t2) || !got2.SoftDeleteEnabled {
+		t.Fatalf("unexpected checkpoint 2: %+v", got2)
 	}
 }

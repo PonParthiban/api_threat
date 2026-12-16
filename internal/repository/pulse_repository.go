@@ -3,8 +3,11 @@ package repository
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -53,7 +56,8 @@ type PulseRepository interface {
 
 // PostgresPulseRepository persists pulses and indicators using PostgreSQL transactions.
 type PostgresPulseRepository struct {
-	db TxBeginner
+	db                          TxBeginner
+	SoftDeleteRemovedIndicators bool
 }
 
 var (
@@ -63,7 +67,7 @@ var (
 	_ PulseRepository = (*PostgresPulseRepository)(nil)
 )
 
-// NewPulseRepository constructs a PostgresPulseRepository backed by db.
+// NewPulseRepository constructs a PostgresPulseRepository backed by db with soft-deletion off by default.
 func NewPulseRepository(db TxBeginner) *PostgresPulseRepository {
 	return &PostgresPulseRepository{db: db}
 }
@@ -77,8 +81,10 @@ func (r *PostgresPulseRepository) SavePulseWithIndicators(ctx context.Context, p
 
 // SavePulseWithResult atomically persists a pulse with deduplication and update handling:
 //   - New pulses are inserted along with their deduplicated indicators.
-//   - Existing pulses with newer modified timestamps (or changed metadata) are updated,
-//     their indicators are upserted, and removed indicators are pruned.
+//   - Existing pulses with newer modified timestamps, changed metadata, or changed indicators
+//     are updated and their indicators upserted.
+//   - When SoftDeleteRemovedIndicators is enabled, indicators absent from an updated pulse are
+//     soft-deleted via removed_at instead of hard-deleted.
 //   - Existing unchanged or older pulses are skipped without rewriting indicators.
 func (r *PostgresPulseRepository) SavePulseWithResult(ctx context.Context, pulse models.Pulse) (result PulseSaveResult, err error) {
 	if r == nil || r.db == nil {
@@ -106,21 +112,23 @@ func (r *PostgresPulseRepository) SavePulseWithResult(ctx context.Context, pulse
 		}
 	}()
 
-	outcome, err := upsertPulse(ctx, tx, pulse)
+	deduped := deduplicateIndicators(pulse.Indicators)
+	indicatorsHash := computeIndicatorsHash(deduped, r.SoftDeleteRemovedIndicators)
+
+	outcome, err := upsertPulse(ctx, tx, pulse, indicatorsHash)
 	if err != nil {
 		return result, err
 	}
 	result.Outcome = outcome
 
 	if outcome != PulseUnchanged {
-		deduped := deduplicateIndicators(pulse.Indicators)
 		if err := upsertIndicators(ctx, tx, pulse.ID, deduped); err != nil {
 			return result, err
 		}
 		result.IndicatorsProcessed = len(deduped)
 
-		if outcome == PulseUpdated {
-			pruned, err := pruneRemovedIndicators(ctx, tx, pulse.ID, deduped)
+		if outcome == PulseUpdated && r.SoftDeleteRemovedIndicators {
+			pruned, err := softDeleteRemovedIndicators(ctx, tx, pulse.ID, deduped)
 			if err != nil {
 				return result, err
 			}
@@ -136,13 +144,14 @@ func (r *PostgresPulseRepository) SavePulseWithResult(ctx context.Context, pulse
 }
 
 // InsertPulse inserts a pulse or updates its mutable fields when the incoming pulse
-// is newer or has changed metadata, skipping identical or older versions.
+// is newer or has changed metadata/indicators, skipping identical or older versions.
 func InsertPulse(ctx context.Context, db DBTX, pulse models.Pulse) error {
-	_, err := upsertPulse(ctx, db, pulse)
+	deduped := deduplicateIndicators(pulse.Indicators)
+	_, err := upsertPulse(ctx, db, pulse, computeIndicatorsHash(deduped, false))
 	return err
 }
 
-func upsertPulse(ctx context.Context, db DBTX, pulse models.Pulse) (PulseSaveOutcome, error) {
+func upsertPulse(ctx context.Context, db DBTX, pulse models.Pulse, indicatorsHash string) (PulseSaveOutcome, error) {
 	if db == nil {
 		return "", errors.New("database executor is nil")
 	}
@@ -153,19 +162,20 @@ func upsertPulse(ctx context.Context, db DBTX, pulse models.Pulse) (PulseSaveOut
 	query := `
 		INSERT INTO pulses (
 			id, name, description, author_name,
-			tlp, created, modified
+			tlp, created, modified, indicators_hash
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (id)
 		DO UPDATE SET
 			name = EXCLUDED.name,
 			description = EXCLUDED.description,
 			author_name = EXCLUDED.author_name,
 			tlp = EXCLUDED.tlp,
-			modified = EXCLUDED.modified
+			modified = EXCLUDED.modified,
+			indicators_hash = EXCLUDED.indicators_hash
 		WHERE
-			pulses.modified IS NULL
-			OR (EXCLUDED.modified IS NOT NULL AND pulses.modified < EXCLUDED.modified)
+			(pulses.modified IS NULL AND EXCLUDED.modified IS NOT NULL)
+			OR (pulses.modified IS NOT NULL AND EXCLUDED.modified IS NOT NULL AND pulses.modified < EXCLUDED.modified)
 			OR (
 				pulses.modified IS NOT DISTINCT FROM EXCLUDED.modified
 				AND (
@@ -173,6 +183,7 @@ func upsertPulse(ctx context.Context, db DBTX, pulse models.Pulse) (PulseSaveOut
 					OR pulses.description IS DISTINCT FROM EXCLUDED.description
 					OR pulses.author_name IS DISTINCT FROM EXCLUDED.author_name
 					OR pulses.tlp IS DISTINCT FROM EXCLUDED.tlp
+					OR pulses.indicators_hash IS DISTINCT FROM EXCLUDED.indicators_hash
 				)
 			)
 		RETURNING (xmax = 0)
@@ -189,6 +200,7 @@ func upsertPulse(ctx context.Context, db DBTX, pulse models.Pulse) (PulseSaveOut
 		pulse.TLP,
 		nullableTimestamp(pulse.Created),
 		nullableTimestamp(pulse.Modified),
+		indicatorsHash,
 	).Scan(&inserted)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -204,7 +216,7 @@ func upsertPulse(ctx context.Context, db DBTX, pulse models.Pulse) (PulseSaveOut
 }
 
 // InsertIndicators deduplicates and upserts all indicators belonging to a pulse,
-// updating existing indicators only when their fields actually changed.
+// updating existing indicators only when their fields actually changed or when restoring a soft-deleted row.
 func InsertIndicators(ctx context.Context, db DBTX, pulse models.Pulse) error {
 	return upsertIndicators(ctx, db, pulse.ID, deduplicateIndicators(pulse.Indicators))
 }
@@ -219,18 +231,20 @@ func upsertIndicators(ctx context.Context, db DBTX, pulseID string, indicators [
 
 	query := `
 		INSERT INTO indicators (
-			id, pulse_id, indicator, type, is_active, created
+			id, pulse_id, indicator, type, is_active, created, removed_at
 		)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		VALUES ($1, $2, $3, $4, $5, $6, NULL)
 		ON CONFLICT (pulse_id, id)
 		DO UPDATE SET
 			indicator = EXCLUDED.indicator,
 			type = EXCLUDED.type,
-			is_active = EXCLUDED.is_active
+			is_active = EXCLUDED.is_active,
+			removed_at = NULL
 		WHERE
 			indicators.indicator IS DISTINCT FROM EXCLUDED.indicator
 			OR indicators.type IS DISTINCT FROM EXCLUDED.type
 			OR indicators.is_active IS DISTINCT FROM EXCLUDED.is_active
+			OR indicators.removed_at IS NOT NULL
 	`
 
 	for _, indicator := range indicators {
@@ -256,11 +270,15 @@ func upsertIndicators(ctx context.Context, db DBTX, pulseID string, indicators [
 	return nil
 }
 
-func pruneRemovedIndicators(ctx context.Context, db DBTX, pulseID string, keep []models.Indicator) (int64, error) {
+func softDeleteRemovedIndicators(ctx context.Context, db DBTX, pulseID string, keep []models.Indicator) (int64, error) {
 	if len(keep) == 0 {
-		tag, err := db.Exec(ctx, `DELETE FROM indicators WHERE pulse_id = $1`, pulseID)
+		tag, err := db.Exec(
+			ctx,
+			`UPDATE indicators SET removed_at = NOW(), is_active = false WHERE pulse_id = $1 AND removed_at IS NULL`,
+			pulseID,
+		)
 		if err != nil {
-			return 0, fmt.Errorf("prune indicators for pulse %s: %w", pulseID, err)
+			return 0, fmt.Errorf("soft delete indicators for pulse %s: %w", pulseID, err)
 		}
 		return tag.RowsAffected(), nil
 	}
@@ -272,12 +290,12 @@ func pruneRemovedIndicators(ctx context.Context, db DBTX, pulseID string, keep [
 
 	tag, err := db.Exec(
 		ctx,
-		`DELETE FROM indicators WHERE pulse_id = $1 AND NOT (id = ANY($2))`,
+		`UPDATE indicators SET removed_at = NOW(), is_active = false WHERE pulse_id = $1 AND removed_at IS NULL AND NOT (id = ANY($2))`,
 		pulseID,
 		ids,
 	)
 	if err != nil {
-		return 0, fmt.Errorf("prune removed indicators for pulse %s: %w", pulseID, err)
+		return 0, fmt.Errorf("soft delete removed indicators for pulse %s: %w", pulseID, err)
 	}
 	return tag.RowsAffected(), nil
 }
@@ -300,6 +318,24 @@ func deduplicateIndicators(indicators []models.Indicator) []models.Indicator {
 		deduped = append(deduped, ind)
 	}
 	return deduped
+}
+
+// computeIndicatorsHash computes a deterministic SHA-256 fingerprint of the pulse's
+// deduplicated indicators and soft-delete mode. Including softDelete ensures enabling
+// SOFT_DELETE_REMOVED_INDICATORS later re-processes otherwise unchanged pulses once.
+func computeIndicatorsHash(indicators []models.Indicator, softDelete bool) string {
+	sorted := make([]models.Indicator, len(indicators))
+	copy(sorted, indicators)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].ID < sorted[j].ID
+	})
+
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "v1:soft_delete=%t\n", softDelete)
+	for _, ind := range sorted {
+		_, _ = fmt.Fprintf(h, "%d\x00%s\x00%s\x00%t\n", ind.ID, ind.Indicator, ind.Type, ind.IsActive == 1)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func nullableTimestamp(ts string) any {

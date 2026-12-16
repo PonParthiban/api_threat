@@ -58,21 +58,13 @@ func main() {
 	client.RequestTimeout = httpTimeout
 
 	pulseRepo := repository.NewPulseRepository(db)
+	pulseRepo.SoftDeleteRemovedIndicators = cfg.SoftDeleteRemovedIndicators
+	checkpointRepo := repository.NewCheckpointRepository(db)
 	pulseService := services.NewPulseService(client, pulseRepo)
 
 	// 5. Run once or on a recurring schedule depending on COLLECTION_INTERVAL
 	if cfg.CollectionInterval <= 0 {
-		runCtx := rootCtx
-		var cancelRun context.CancelFunc
-		if cfg.RunTimeout > 0 {
-			runCtx, cancelRun = context.WithTimeout(rootCtx, cfg.RunTimeout)
-		}
-
-		err := collectOnce(runCtx, pulseService, cfg.MaxPages)
-		if cancelRun != nil {
-			cancelRun()
-		}
-		if err != nil {
+		if err := collectOnce(rootCtx, pulseService, checkpointRepo, cfg); err != nil {
 			db.Close()
 			stop()
 			log.Fatalf("Collection failed: %v", err)
@@ -82,8 +74,10 @@ func main() {
 		return
 	}
 
-	sched, err := scheduler.New(cfg.CollectionInterval, cfg.RunTimeout, func(ctx context.Context) error {
-		return collectOnce(ctx, pulseService, cfg.MaxPages)
+	// Pass 0 runTimeout to scheduler because CollectWithCheckpoint selects
+	// InitialRunTimeout for full runs and RunTimeout for incremental runs.
+	sched, err := scheduler.New(cfg.CollectionInterval, 0, func(ctx context.Context) error {
+		return collectOnce(ctx, pulseService, checkpointRepo, cfg)
 	})
 	if err != nil {
 		db.Close()
@@ -91,7 +85,14 @@ func main() {
 		log.Fatalf("Failed to initialize scheduler: %v", err)
 	}
 
-	log.Printf("Starting scheduled collection every %s (run timeout: %s)", cfg.CollectionInterval, cfg.RunTimeout)
+	log.Printf(
+		"Starting scheduled collection every %s (initial timeout: %s, incremental timeout: %s, overlap: %s, soft delete: %t)",
+		cfg.CollectionInterval,
+		cfg.InitialRunTimeout,
+		cfg.RunTimeout,
+		cfg.CheckpointOverlap,
+		cfg.SoftDeleteRemovedIndicators,
+	)
 	if err := sched.Start(rootCtx); err != nil {
 		db.Close()
 		stop()
@@ -100,15 +101,27 @@ func main() {
 	log.Println("Collection scheduler stopped cleanly.")
 }
 
-func collectOnce(ctx context.Context, pulseService *services.PulseService, maxPages int) error {
+func collectOnce(
+	ctx context.Context,
+	pulseService *services.PulseService,
+	checkpointRepo repository.CheckpointRepository,
+	cfg config.Config,
+) error {
 	fmt.Println("\nFetching pulses from AlienVault...")
 
-	summary, collectErr := pulseService.CollectPulses(ctx, services.CollectOptions{
-		TxTimeout: dbTxTimeout,
-		MaxPages:  maxPages,
-		OnPulseSaved: func(pulse models.Pulse) {
-			fmt.Println("\nSaved Pulse:", pulse.Name)
-			fmt.Println("Indicators:", len(pulse.Indicators))
+	summary, collectErr := pulseService.CollectWithCheckpoint(ctx, checkpointRepo, services.CheckpointCollectOptions{
+		Source:            repository.DefaultCheckpointSource,
+		Overlap:           cfg.CheckpointOverlap,
+		InitialRunTimeout: cfg.InitialRunTimeout,
+		RunTimeout:        cfg.RunTimeout,
+		SoftDeleteEnabled: cfg.SoftDeleteRemovedIndicators,
+		CollectOptions: services.CollectOptions{
+			TxTimeout: dbTxTimeout,
+			MaxPages:  cfg.MaxPages,
+			OnPulseSaved: func(pulse models.Pulse) {
+				fmt.Println("\nSaved Pulse:", pulse.Name)
+				fmt.Println("Indicators:", len(pulse.Indicators))
+			},
 		},
 	})
 
@@ -124,7 +137,8 @@ func collectOnce(ctx context.Context, pulseService *services.PulseService, maxPa
 	fmt.Println("Pulses deduplicated (in-run):", summary.PulsesDeduplicated)
 	fmt.Println("Pulses failed:", summary.PulsesFailed)
 	fmt.Println("Indicators processed:", summary.IndicatorsSaved)
-	fmt.Println("Indicators pruned:", summary.IndicatorsPruned)
+	fmt.Println("Indicators soft-deleted:", summary.IndicatorsPruned)
+	fmt.Println("Checkpoint updated:", summary.CheckpointUpdated)
 	fmt.Println("================================")
 
 	return collectionResultError(summary, collectErr)

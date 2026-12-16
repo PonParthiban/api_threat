@@ -3,10 +3,13 @@ package services
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"time"
 
@@ -15,7 +18,8 @@ import (
 )
 
 const (
-	defaultPulseTxTimeout = 30 * time.Second
+	defaultPulseTxTimeout    = 30 * time.Second
+	checkpointPersistTimeout = 5 * time.Second
 )
 
 // PulseClient abstracts paginated retrieval of raw OTX pulse pages.
@@ -23,11 +27,28 @@ type PulseClient interface {
 	GetPulsesPage(ctx context.Context, pageURL string) ([]byte, error)
 }
 
-// CollectOptions configures transaction timeouts, page caps, and optional progress hooks for collection.
+// ModifiedSincePulseClient is an optional PulseClient extension supporting modified_since filtering.
+type ModifiedSincePulseClient interface {
+	GetPulsesPageSince(ctx context.Context, pageURL string, modifiedSince *time.Time) ([]byte, error)
+}
+
+// CollectOptions configures transaction timeouts, page caps, incremental filtering,
+// and optional progress hooks for collection.
 type CollectOptions struct {
-	TxTimeout    time.Duration
-	MaxPages     int
-	OnPulseSaved func(pulse models.Pulse)
+	TxTimeout     time.Duration
+	MaxPages      int
+	ModifiedSince *time.Time
+	OnPulseSaved  func(pulse models.Pulse)
+}
+
+// CheckpointCollectOptions configures checkpointed incremental collection and run timeouts.
+type CheckpointCollectOptions struct {
+	Source            string
+	Overlap           time.Duration
+	InitialRunTimeout time.Duration
+	RunTimeout        time.Duration
+	SoftDeleteEnabled bool
+	CollectOptions    CollectOptions
 }
 
 // CollectSummary reports counts across all pages processed in a collection run.
@@ -43,14 +64,17 @@ type CollectSummary struct {
 	PulsesFailed       int
 	IndicatorsSaved    int
 	IndicatorsPruned   int64
+	StoppedEarly       bool
+	CheckpointUpdated  bool
 }
 
 type seenPulseInfo struct {
-	modified    string
-	name        string
-	description string
-	authorName  string
-	tlp         string
+	modified        string
+	name            string
+	description     string
+	authorName      string
+	tlp             string
+	indicatorsState string
 }
 
 // PulseService orchestrates fetching, parsing, and persisting AlienVault OTX pulses.
@@ -65,6 +89,78 @@ func NewPulseService(client PulseClient, repo repository.PulseRepository) *Pulse
 		client: client,
 		repo:   repo,
 	}
+}
+
+// CollectWithCheckpoint loads the last saved checkpoint (if any), runs either an
+// incremental modified_since collection (with overlap) or a full backfill (using
+// InitialRunTimeout), and advances the checkpoint only after a fully successful,
+// uncapped run with zero failed pulses.
+func (s *PulseService) CollectWithCheckpoint(
+	ctx context.Context,
+	cpRepo repository.CheckpointRepository,
+	opts CheckpointCollectOptions,
+) (CollectSummary, error) {
+	if cpRepo == nil {
+		return CollectSummary{}, errors.New("checkpoint repository must not be nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	source := strings.TrimSpace(opts.Source)
+	if source == "" {
+		source = repository.DefaultCheckpointSource
+	}
+
+	cp, err := cpRepo.GetCheckpoint(ctx, source)
+	if err != nil {
+		return CollectSummary{}, fmt.Errorf("load checkpoint: %w", err)
+	}
+
+	collectOpts := opts.CollectOptions
+	isFullRun := cp == nil
+	if cp != nil {
+		if opts.SoftDeleteEnabled && !cp.SoftDeleteEnabled {
+			log.Println("SOFT_DELETE_REMOVED_INDICATORS enabled after previous checkpoint; running full collection to sync soft-deletes")
+			isFullRun = true
+		} else {
+			overlap := opts.Overlap
+			if overlap < 0 {
+				overlap = 0
+			}
+			since := cp.LastModifiedSince.Add(-overlap)
+			collectOpts.ModifiedSince = &since
+		}
+	}
+
+	runCtx := ctx
+	var cancelRun context.CancelFunc
+	timeout := opts.RunTimeout
+	if isFullRun {
+		timeout = opts.InitialRunTimeout
+	}
+	if timeout > 0 {
+		runCtx, cancelRun = context.WithTimeout(ctx, timeout)
+		defer cancelRun()
+	}
+
+	runStartedAt := time.Now().UTC()
+	summary, collectErr := s.CollectPulses(runCtx, collectOpts)
+	if collectErr != nil || summary.PulsesFailed > 0 || summary.StoppedEarly {
+		return summary, collectErr
+	}
+
+	saveCtx, cancelSave := context.WithTimeout(ctx, checkpointPersistTimeout)
+	defer cancelSave()
+	if err := cpRepo.SaveCheckpoint(saveCtx, repository.Checkpoint{
+		Source:            source,
+		LastModifiedSince: runStartedAt,
+		SoftDeleteEnabled: opts.SoftDeleteEnabled,
+	}); err != nil {
+		return summary, fmt.Errorf("save checkpoint: %w", err)
+	}
+	summary.CheckpointUpdated = true
+	return summary, nil
 }
 
 // CollectPulses paginates through all subscribed OTX pulse pages and saves each pulse
@@ -92,7 +188,7 @@ func (s *PulseService) CollectPulses(ctx context.Context, opts CollectOptions) (
 			return summary, err
 		}
 
-		response, err := s.fetchAndParsePage(ctx, pageURL)
+		response, err := s.fetchAndParsePage(ctx, pageURL, opts.ModifiedSince)
 		if err != nil {
 			return summary, fmt.Errorf("fetch page %d: %w", summary.PagesFetched+1, err)
 		}
@@ -115,6 +211,7 @@ func (s *PulseService) CollectPulses(ctx context.Context, opts CollectOptions) (
 			break
 		}
 		if opts.MaxPages > 0 && summary.PagesFetched >= opts.MaxPages {
+			summary.StoppedEarly = true
 			log.Printf("Stopping collection early: reached max pages limit (%d) while more pages remain", opts.MaxPages)
 			break
 		}
@@ -128,8 +225,20 @@ func (s *PulseService) CollectPulses(ctx context.Context, opts CollectOptions) (
 	return summary, nil
 }
 
-func (s *PulseService) fetchAndParsePage(ctx context.Context, pageURL string) (*models.APIResponse, error) {
-	data, err := s.client.GetPulsesPage(ctx, pageURL)
+func (s *PulseService) fetchAndParsePage(ctx context.Context, pageURL string, modifiedSince *time.Time) (*models.APIResponse, error) {
+	var (
+		data []byte
+		err  error
+	)
+	if modifiedSince != nil && pageURL == "" {
+		msClient, ok := s.client.(ModifiedSincePulseClient)
+		if !ok {
+			return nil, errors.New("pulse client does not support modified_since filtering")
+		}
+		data, err = msClient.GetPulsesPageSince(ctx, pageURL, modifiedSince)
+	} else {
+		data, err = s.client.GetPulsesPage(ctx, pageURL)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -173,11 +282,12 @@ func (s *PulseService) savePagePulses(
 		}
 
 		seenPulses[pulse.ID] = seenPulseInfo{
-			modified:    pulse.Modified,
-			name:        pulse.Name,
-			description: pulse.Description,
-			authorName:  pulse.AuthorName,
-			tlp:         pulse.TLP,
+			modified:        pulse.Modified,
+			name:            pulse.Name,
+			description:     pulse.Description,
+			authorName:      pulse.AuthorName,
+			tlp:             pulse.TLP,
+			indicatorsState: indicatorsDigest(pulse.Indicators),
 		}
 
 		switch res.Outcome {
@@ -206,10 +316,11 @@ func (s *PulseService) savePagePulses(
 }
 
 func isDuplicateOrOlderInRun(prev seenPulseInfo, curr models.Pulse) bool {
-	sameMetadata := prev.name == curr.Name &&
+	sameContent := prev.name == curr.Name &&
 		prev.description == curr.Description &&
 		prev.authorName == curr.AuthorName &&
-		prev.tlp == curr.TLP
+		prev.tlp == curr.TLP &&
+		prev.indicatorsState == indicatorsDigest(curr.Indicators)
 
 	if prev.modified != "" && curr.Modified != "" {
 		prevTime, okPrev := parseOTXTime(prev.modified)
@@ -221,11 +332,25 @@ func isDuplicateOrOlderInRun(prev seenPulseInfo, curr models.Pulse) bool {
 			if currTime.After(prevTime) {
 				return false
 			}
-			return sameMetadata
+			return sameContent
 		}
 	}
 
-	return prev.modified == curr.Modified && sameMetadata
+	return prev.modified == curr.Modified && sameContent
+}
+
+func indicatorsDigest(indicators []models.Indicator) string {
+	sorted := make([]models.Indicator, len(indicators))
+	copy(sorted, indicators)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].ID < sorted[j].ID
+	})
+
+	h := sha256.New()
+	for _, ind := range sorted {
+		_, _ = fmt.Fprintf(h, "%d\x00%s\x00%s\x00%t\n", ind.ID, ind.Indicator, ind.Type, ind.IsActive == 1)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func parseOTXTime(value string) (time.Time, bool) {

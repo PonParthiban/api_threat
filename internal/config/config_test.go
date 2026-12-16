@@ -11,6 +11,9 @@ func TestLoad_Defaults(t *testing.T) {
 	t.Setenv("OTX_MAX_PAGES", "")
 	t.Setenv("COLLECTION_INTERVAL", "")
 	t.Setenv("COLLECTION_RUN_TIMEOUT", "")
+	t.Setenv("COLLECTION_INITIAL_RUN_TIMEOUT", "")
+	t.Setenv("COLLECTION_CHECKPOINT_OVERLAP", "")
+	t.Setenv("SOFT_DELETE_REMOVED_INDICATORS", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -31,6 +34,15 @@ func TestLoad_Defaults(t *testing.T) {
 	if cfg.RunTimeout != DefaultRunTimeout {
 		t.Fatalf("expected default RunTimeout %s, got %s", DefaultRunTimeout, cfg.RunTimeout)
 	}
+	if cfg.InitialRunTimeout != DefaultInitialRunTimeout {
+		t.Fatalf("expected default InitialRunTimeout %s, got %s", DefaultInitialRunTimeout, cfg.InitialRunTimeout)
+	}
+	if cfg.CheckpointOverlap != DefaultCheckpointOverlap {
+		t.Fatalf("expected default CheckpointOverlap %s, got %s", DefaultCheckpointOverlap, cfg.CheckpointOverlap)
+	}
+	if cfg.SoftDeleteRemovedIndicators != DefaultSoftDeleteRemovedIndicator {
+		t.Fatalf("expected default SoftDeleteRemovedIndicators %t, got %t", DefaultSoftDeleteRemovedIndicator, cfg.SoftDeleteRemovedIndicators)
+	}
 }
 
 func TestLoad_ValidOverrides(t *testing.T) {
@@ -39,6 +51,9 @@ func TestLoad_ValidOverrides(t *testing.T) {
 	t.Setenv("OTX_MAX_PAGES", "3")
 	t.Setenv("COLLECTION_INTERVAL", "15m")
 	t.Setenv("COLLECTION_RUN_TIMEOUT", "2m")
+	t.Setenv("COLLECTION_INITIAL_RUN_TIMEOUT", "0s")
+	t.Setenv("COLLECTION_CHECKPOINT_OVERLAP", "2m")
+	t.Setenv("SOFT_DELETE_REMOVED_INDICATORS", "true")
 
 	cfg, err := Load()
 	if err != nil {
@@ -56,6 +71,15 @@ func TestLoad_ValidOverrides(t *testing.T) {
 	if cfg.RunTimeout != 2*time.Minute {
 		t.Fatalf("expected RunTimeout 2m, got %s", cfg.RunTimeout)
 	}
+	if cfg.InitialRunTimeout != 0 {
+		t.Fatalf("expected InitialRunTimeout 0, got %s", cfg.InitialRunTimeout)
+	}
+	if cfg.CheckpointOverlap != 2*time.Minute {
+		t.Fatalf("expected CheckpointOverlap 2m, got %s", cfg.CheckpointOverlap)
+	}
+	if !cfg.SoftDeleteRemovedIndicators {
+		t.Fatal("expected SoftDeleteRemovedIndicators=true")
+	}
 }
 
 func TestLoad_ValidationErrors(t *testing.T) {
@@ -66,6 +90,9 @@ func TestLoad_ValidationErrors(t *testing.T) {
 		maxPages           string
 		collectionInterval string
 		runTimeout         string
+		initialRunTimeout  string
+		checkpointOverlap  string
+		softDelete         string
 	}{
 		{name: "missing api key", apiKey: ""},
 		{name: "non-numeric page limit", apiKey: "k", pageLimit: "abc"},
@@ -79,6 +106,11 @@ func TestLoad_ValidationErrors(t *testing.T) {
 		{name: "invalid run timeout", apiKey: "k", runTimeout: "bad"},
 		{name: "zero run timeout", apiKey: "k", runTimeout: "0s"},
 		{name: "negative run timeout", apiKey: "k", runTimeout: "-1m"},
+		{name: "invalid initial run timeout", apiKey: "k", initialRunTimeout: "bad"},
+		{name: "negative initial run timeout", apiKey: "k", initialRunTimeout: "-1m"},
+		{name: "invalid checkpoint overlap", apiKey: "k", checkpointOverlap: "bad"},
+		{name: "negative checkpoint overlap", apiKey: "k", checkpointOverlap: "-5s"},
+		{name: "invalid soft delete bool", apiKey: "k", softDelete: "maybe"},
 	}
 
 	for _, tc := range tests {
@@ -88,6 +120,9 @@ func TestLoad_ValidationErrors(t *testing.T) {
 			t.Setenv("OTX_MAX_PAGES", tc.maxPages)
 			t.Setenv("COLLECTION_INTERVAL", tc.collectionInterval)
 			t.Setenv("COLLECTION_RUN_TIMEOUT", tc.runTimeout)
+			t.Setenv("COLLECTION_INITIAL_RUN_TIMEOUT", tc.initialRunTimeout)
+			t.Setenv("COLLECTION_CHECKPOINT_OVERLAP", tc.checkpointOverlap)
+			t.Setenv("SOFT_DELETE_REMOVED_INDICATORS", tc.softDelete)
 
 			if _, err := Load(); err == nil {
 				t.Fatalf("expected validation error for %s", tc.name)
