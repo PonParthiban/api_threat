@@ -1,0 +1,969 @@
+<!DOCTYPE html><html lang="en" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Regional Threat Overview — SentinelOTX</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'severity-critical': '#EF4444',
+        'on-severity-critical': '#1C1C1C',
+        'severity-high': '#F97316',
+        'on-severity-high': '#181C1A',
+        'severity-medium': '#EAB308',
+        'on-severity-medium': '#181C1A',
+        'severity-low': '#38BDF8',
+        'on-severity-low': '#0B0F0D',
+        'status-verified': '#10B981',
+        'on-status-verified': '#002113',
+        'light-primary': '#006C49',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#10B981',
+        'light-on-primary-container': '#00422B',
+        'light-secondary': '#9D4300',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#FD761A',
+        'light-on-secondary-container': '#5C2400',
+        'light-tertiary': '#A43A3A',
+        'light-on-tertiary': '#FFFFFF',
+        'light-tertiary-container': '#FC7C78',
+        'light-on-tertiary-container': '#711419',
+        'light-error': '#BA1A1A',
+        'light-on-error': '#FFFFFF',
+        'light-error-container': '#FFDAD6',
+        'light-on-error-container': '#93000A',
+        'light-background': '#F7FAF6',
+        'light-on-background': '#181C1A',
+        'light-surface': '#F7FAF6',
+        'light-surface-dim': '#D8DBD7',
+        'light-surface-bright': '#F7FAF6',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#F1F4F0',
+        'light-surface-container': '#ECEFEB',
+        'light-surface-container-high': '#E6E9E5',
+        'light-surface-container-highest': '#E0E3DF',
+        'light-on-surface': '#181C1A',
+        'light-surface-variant': '#D7E6DB',
+        'light-on-surface-variant': '#3C4A42',
+        'light-outline': '#6C7A71',
+        'light-outline-variant': '#BBCABF',
+        'dark-primary': '#4EDEA3',
+        'dark-on-primary': '#003824',
+        'dark-primary-container': '#10B981',
+        'dark-on-primary-container': '#00422B',
+        'dark-secondary': '#FFB690',
+        'dark-on-secondary': '#552100',
+        'dark-secondary-container': '#EC6A06',
+        'dark-on-secondary-container': '#421800',
+        'dark-tertiary': '#FFB3AF',
+        'dark-on-tertiary': '#650911',
+        'dark-tertiary-container': '#FC7C78',
+        'dark-on-tertiary-container': '#711419',
+        'dark-error': '#FFB4AB',
+        'dark-on-error': '#690005',
+        'dark-error-container': '#93000A',
+        'dark-on-error-container': '#FFDAD6',
+        'dark-background': '#101412',
+        'dark-on-background': '#E0E3DF',
+        'dark-surface': '#101412',
+        'dark-surface-dim': '#101412',
+        'dark-surface-bright': '#363A38',
+        'dark-surface-container-lowest': '#0B0F0D',
+        'dark-surface-container-low': '#181C1A',
+        'dark-surface-container': '#1C201E',
+        'dark-surface-container-high': '#272B29',
+        'dark-surface-container-highest': '#323633',
+        'dark-on-surface': '#E0E3DF',
+        'dark-surface-variant': '#3C4A42',
+        'dark-on-surface-variant': '#BBCABF',
+        'dark-outline': '#86948A',
+        'dark-outline-variant': '#3C4A42',
+      },
+      borderRadius: {
+        'xs': '4px',
+        'sm': '6px',
+        'DEFAULT': '8px',
+        'md': '8px',
+        'lg': '12px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        '2xl': '32px',
+        'section': '24px',
+      },
+      fontFamily: {
+        'display': ['"Space Grotesk"', 'sans-serif'],
+        'headline': ['"Space Grotesk"', 'sans-serif'],
+        'title': ['"Geist"', 'sans-serif'],
+        'body': ['"Geist"', 'sans-serif'],
+        'label': ['"Geist"', 'sans-serif'],
+        'mono': ['"Geist Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '44px', letterSpacing: '-0.5px', fontWeight: '700' }],
+        'display-lg-mobile': ['28px', { lineHeight: '34px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-lg': ['24px', { lineHeight: '30px', letterSpacing: '-0.25px', fontWeight: '600' }],
+        'headline-md': ['18px', { lineHeight: '24px', letterSpacing: '-0.1px', fontWeight: '600' }],
+        'title-md': ['15px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['13px', { lineHeight: '18px', letterSpacing: '0.1px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '16px', letterSpacing: '0.3px', fontWeight: '500' }],
+        'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'mono-sm': ['11px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'panel-enter': '200ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'panel-enter': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'panel-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500&amp;family=Geist:wght@400;500;600&amp;family=Space+Grotesk:wght@600;700&amp;display=swap" rel="stylesheet">
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <style>
+    [hidden] { display: none !important; }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body class="bg-light-background dark:bg-dark-background text-light-on-background dark:text-dark-on-background font-body antialiased selection:bg-light-primary dark:selection:bg-dark-primary selection:text-light-on-primary dark:selection:text-dark-on-primary">
+
+  <div class="min-h-[1024px] flex flex-col lg:flex-row" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+    <!-- Mobile Sidebar Backdrop -->
+    <div id="sidebar-backdrop" onclick="toggleMobileSidebar(false)" class="fixed inset-0 z-40 bg-light-surface-dim/80 dark:bg-dark-surface-container-lowest/80 hidden lg:hidden"></div>
+
+    <!-- Persistent Left Sidebar (240px) -->
+    <aside id="app-sidebar" class="fixed inset-y-0 left-0 z-50 w-60 min-h-[1024px] flex flex-col justify-between bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border-r border-light-outline-variant dark:border-dark-outline-variant transform -translate-x-full lg:translate-x-0 lg:static transition-transform duration-panel-enter ease-panel-enter" data-stitch-vh="min-h-[1024px]===min-h-screen">
+      <div class="flex flex-col gap-lg p-lg">
+        <!-- Brand Mark -->
+        <div class="flex items-center justify-between gap-sm pb-md border-b border-light-outline-variant dark:border-dark-outline-variant">
+          <div class="flex items-center gap-sm">
+            <div class="w-8 h-8 rounded-sm bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary flex items-center justify-center shrink-0">
+              <i data-lucide="radar" class="w-4 h-4"></i>
+            </div>
+            <div class="flex flex-col">
+              <span class="font-headline text-title-md text-light-on-surface dark:text-dark-on-surface leading-tight" data-design-text-token="title-md">SentinelOTX</span>
+              <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">SOC Regional Intel</span>
+            </div>
+          </div>
+          <button type="button" onclick="toggleMobileSidebar(false)" aria-label="Close navigation" class="lg:hidden p-xs rounded-sm text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface">
+            <i data-lucide="x" class="w-4 h-4"></i>
+          </button>
+        </div>
+
+        <!-- Primary Navigation -->
+        <nav aria-label="Primary SOC Navigation" class="flex flex-col gap-xs">
+          <a href="#overview" class="flex items-center gap-md px-md py-sm rounded-sm bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-primary dark:text-dark-primary">
+            <i data-lucide="layout-dashboard" class="w-4 h-4 shrink-0"></i>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Overview</span>
+          </a>
+          <a href="#threat-intelligence" class="flex items-center gap-md px-md py-sm rounded-sm text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change">
+            <i data-lucide="shield-alert" class="w-4 h-4 shrink-0"></i>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Threat Intelligence</span>
+          </a>
+          <a href="#regional-threats" class="flex items-center gap-md px-md py-sm rounded-sm text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change">
+            <i data-lucide="map-pin" class="w-4 h-4 shrink-0"></i>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Regional Threats</span>
+          </a>
+          <a href="#attack-techniques" class="flex items-center gap-md px-md py-sm rounded-sm text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change">
+            <i data-lucide="crosshair" class="w-4 h-4 shrink-0"></i>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Attack Techniques</span>
+          </a>
+          <a href="#indicators" class="flex items-center gap-md px-md py-sm rounded-sm text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change">
+            <i data-lucide="fingerprint" class="w-4 h-4 shrink-0"></i>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Indicators (IOCs)</span>
+          </a>
+          <a href="#vulnerabilities" class="flex items-center gap-md px-md py-sm rounded-sm text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change">
+            <i data-lucide="bug" class="w-4 h-4 shrink-0"></i>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Vulnerabilities (CVEs)</span>
+          </a>
+          <a href="#threat-actors" class="flex items-center gap-md px-md py-sm rounded-sm text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change">
+            <i data-lucide="users" class="w-4 h-4 shrink-0"></i>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Threat Actors</span>
+          </a>
+          <a href="#reports" class="flex items-center gap-md px-md py-sm rounded-sm text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change">
+            <i data-lucide="file-text" class="w-4 h-4 shrink-0"></i>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Reports</span>
+          </a>
+          <a href="#settings" class="flex items-center gap-md px-md py-sm rounded-sm text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change">
+            <i data-lucide="settings" class="w-4 h-4 shrink-0"></i>
+            <span class="font-label text-label-lg" data-design-text-token="label-lg">Settings</span>
+          </a>
+        </nav>
+      </div>
+
+      <!-- Sidebar Footer: OTX Feed & Demo Telemetry Status -->
+      <div class="p-lg border-t border-light-outline-variant dark:border-dark-outline-variant flex flex-col gap-sm">
+        <div class="flex items-center justify-between gap-sm">
+          <div class="flex items-center gap-xs">
+            <!-- COMPONENT: badge-dot -->
+            <span data-component-id="badge-dot" data-component-type="badge" data-component-variant="dot" role="status" aria-label="Demo telemetry active" class="inline-block w-2 h-2 rounded-full bg-status-verified"></span>
+            <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">OTX Feed: Ready</span>
+          </div>
+          <!-- COMPONENT: badge-verified -->
+          <span data-component-id="badge-verified" data-component-type="badge" data-component-variant="success" role="status" class="inline-flex items-center px-sm py-xs rounded-xs bg-status-verified text-on-status-verified">
+            <span class="font-mono text-mono-sm uppercase" data-design-text-token="mono-sm">Demo Data</span>
+          </span>
+        </div>
+        <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums" data-design-text-token="mono-sm">Go API: /api/v1/*</span>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="flex-1 flex flex-col min-w-0">
+
+      <!-- Top Navigation Bar -->
+      <header class="sticky top-0 z-30 bg-light-surface dark:bg-dark-surface border-b border-light-outline-variant dark:border-dark-outline-variant px-lg lg:px-xl py-md">
+        <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-md">
+          <div class="flex items-center gap-md flex-1 min-w-0">
+            <button type="button" onclick="toggleMobileSidebar(true)" aria-label="Open navigation" class="lg:hidden inline-flex items-center justify-center w-9 h-9 rounded-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface">
+              <i data-lucide="menu" class="w-4 h-4"></i>
+            </button>
+
+            <!-- Global Search Bar -->
+            <div class="relative flex-1 max-w-md">
+              <span aria-hidden="true" class="absolute left-md top-1/2 -translate-y-1/2 text-light-on-surface-variant dark:text-dark-on-surface-variant pointer-events-none flex items-center">
+                <i data-lucide="search" class="w-4 h-4"></i>
+              </span>
+              <input id="global-search-input" type="search" placeholder="Search pulse, IOC, CVE, or MITRE ID..." class="w-full pl-2xl pr-md py-xs rounded-sm bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant text-body-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant dark:placeholder:text-dark-on-surface-variant focus:outline-none focus:border-light-primary dark:focus:border-dark-primary focus:ring-1 focus:ring-light-primary dark:focus:ring-dark-primary">
+            </div>
+          </div>
+
+          <!-- Top Controls: Location Selector, Date Range, Notifications, Profile -->
+          <div class="flex flex-wrap items-center gap-sm">
+            <!-- Location Selector -->
+            <div class="flex items-center gap-xs px-md py-xs rounded-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
+              <i data-lucide="map-pin" class="w-4 h-4 text-light-primary dark:text-dark-primary shrink-0"></i>
+              <select id="location-selector" aria-label="Select region" class="bg-transparent border-0 p-0 pr-lg font-label text-label-lg text-light-on-surface dark:text-dark-on-surface focus:ring-0">
+                <option value="Coimbatore, Tamil Nadu, India" selected>Coimbatore, Tamil Nadu, IN</option>
+                <option value="Chennai, Tamil Nadu, India">Chennai, Tamil Nadu, IN</option>
+                <option value="Bengaluru, Karnataka, India">Bengaluru, Karnataka, IN</option>
+                <option value="Mumbai, Maharashtra, India">Mumbai, Maharashtra, IN</option>
+                <option value="All Regions">All Monitored Regions</option>
+              </select>
+            </div>
+
+            <!-- Date Range Filter -->
+            <div class="flex items-center gap-xs px-md py-xs rounded-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
+              <i data-lucide="calendar" class="w-4 h-4 text-light-on-surface-variant dark:text-dark-on-surface-variant shrink-0"></i>
+              <select id="date-range-selector" aria-label="Date range" class="bg-transparent border-0 p-0 pr-lg font-label text-label-lg text-light-on-surface dark:text-dark-on-surface focus:ring-0">
+                <option value="30d" selected>Last 30 Days</option>
+                <option value="7d">Last 7 Days</option>
+                <option value="90d">Last 90 Days</option>
+              </select>
+            </div>
+
+            <!-- Notification Icon -->
+            <!-- COMPONENT: button-icon -->
+            <button data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="3 unread regional threat alerts" class="relative inline-flex items-center justify-center w-9 h-9 rounded-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change">
+              <i data-lucide="bell" class="w-4 h-4"></i>
+              <span class="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-severity-high"></span>
+            </button>
+
+            <!-- User Profile -->
+            <div class="flex items-center gap-sm pl-sm border-l border-light-outline-variant dark:border-dark-outline-variant">
+              <div class="w-8 h-8 rounded-sm bg-light-surface-container-high dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-center font-mono text-mono-sm text-light-primary dark:text-dark-primary">
+                <span data-design-text-token="mono-sm">AK</span>
+              </div>
+              <div class="hidden sm:flex flex-col">
+                <span class="font-label text-label-sm text-light-on-surface dark:text-dark-on-surface leading-none" data-design-text-token="label-sm">A. Karthik</span>
+                <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant leading-tight" data-design-text-token="mono-sm">SOC Tier 2</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <!-- Main Dashboard Content -->
+      <main class="flex-1 p-lg lg:p-xl">
+        <div class="max-w-7xl mx-auto flex flex-col gap-xl">
+
+          <!-- Page Title & Regional Attribution Discipline Notice -->
+          <section class="flex flex-col md:flex-row md:items-end justify-between gap-md">
+            <div class="flex flex-col gap-xs">
+              <div class="flex items-center gap-sm">
+                <h1 class="font-headline text-headline-lg text-light-on-surface dark:text-dark-on-surface" data-design-text-token="headline-lg">Regional Threat Intelligence</h1>
+                <span class="inline-flex items-center px-sm py-xs rounded-xs bg-light-surface-container-high dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant font-mono text-mono-sm text-light-primary dark:text-dark-primary" data-design-text-token="mono-sm">OTX-v1</span>
+              </div>
+              <p class="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant max-w-prose text-pretty" data-design-text-token="body-md">
+                Active telemetry for <strong id="active-region-label" class="text-light-on-surface dark:text-dark-on-surface font-medium">Coimbatore, Tamil Nadu, India</strong>. Sample records are marked as demo data; entity mentions indicate contextual correlation, not confirmed compromise.
+              </p>
+            </div>
+            <div class="flex items-center gap-sm">
+              <!-- COMPONENT: button-secondary -->
+              <button data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" onclick="exportVisibleReport()" class="inline-flex items-center justify-center gap-sm px-lg py-sm rounded-sm bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change">
+                <i data-lucide="download" class="w-4 h-4" aria-hidden="true"></i>
+                <span class="font-label text-label-lg" data-design-text-token="label-lg">Export JSON</span>
+              </button>
+              <!-- COMPONENT: button-with-icon -->
+              <a href="../threat-intelligence-detail/ThreatIntelligenceDetail.html" data-component-id="button-with-icon" data-component-type="button" data-component-variant="with-icon" class="inline-flex items-center justify-center gap-sm px-lg py-sm rounded-sm bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary hover:opacity-90 transition-opacity duration-state-change ease-state-change">
+                <i data-lucide="radar" class="w-4 h-4" aria-hidden="true"></i>
+                <span class="font-label text-label-lg" data-design-text-token="label-lg">Inspect Top Pulse</span>
+              </a>
+            </div>
+          </section>
+
+          <!-- Prominent Regional Threat Search & Attribution Filter -->
+          <section aria-label="Regional Threat Search" class="p-lg rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant flex flex-col gap-md">
+            <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-md">
+              <div class="flex-1 flex flex-col sm:flex-row items-stretch sm:items-center gap-sm">
+                <!-- COMPONENT: input-field-icon -->
+                <div class="relative flex-1">
+                  <span aria-hidden="true" class="absolute left-md top-1/2 -translate-y-1/2 text-light-on-surface-variant dark:text-dark-on-surface-variant pointer-events-none flex items-center">
+                    <i data-lucide="globe" class="w-4 h-4"></i>
+                  </span>
+                  <input id="regional-search-input" type="search" value="Coimbatore" placeholder="Search country, state, city, company name, or domain (e.g. Coimbatore)..." class="w-full pl-2xl pr-md py-sm rounded-sm bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant text-body-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant dark:placeholder:text-dark-on-surface-variant focus:outline-none focus:border-light-primary dark:focus:border-dark-primary focus:ring-1 focus:ring-light-primary dark:focus:ring-dark-primary">
+                </div>
+                <select id="search-scope-select" aria-label="Search scope" class="px-md py-sm rounded-sm bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant text-label-lg text-light-on-surface dark:text-dark-on-surface focus:border-light-primary dark:focus:border-dark-primary focus:ring-1 focus:ring-light-primary dark:focus:ring-dark-primary">
+                  <option value="all">All Fields (City / State / Country / Org / Domain)</option>
+                  <option value="city">City</option>
+                  <option value="state">State / Province</option>
+                  <option value="country">Country</option>
+                  <option value="company">Company Name</option>
+                  <option value="domain">Domain Name</option>
+                </select>
+                <!-- COMPONENT: button-primary -->
+                <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" onclick="applyRegionalFilters()" class="inline-flex items-center justify-center gap-sm px-lg py-sm rounded-sm bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary hover:opacity-90 transition-opacity duration-state-change ease-state-change">
+                  <span class="font-label text-label-lg" data-design-text-token="label-lg">Search Region</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Quick Regional Chips & Attribution Separation Toggle -->
+            <div class="flex flex-col md:flex-row md:items-center justify-between gap-md pt-sm border-t border-light-outline-variant dark:border-dark-outline-variant">
+              <div class="flex flex-wrap items-center gap-sm">
+                <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">Quick targets:</span>
+                <button type="button" onclick="quickSearch(&#39;Coimbatore&#39;)" class="px-sm py-xs rounded-xs bg-light-surface-container-high dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant font-mono text-mono-sm text-light-primary dark:text-dark-primary hover:border-light-primary dark:hover:border-dark-primary transition-colors duration-state-change ease-state-change">Coimbatore</button>
+                <button type="button" onclick="quickSearch(&#39;Tamil Nadu&#39;)" class="px-sm py-xs rounded-xs bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change">Tamil Nadu</button>
+                <button type="button" onclick="quickSearch(&#39;India&#39;)" class="px-sm py-xs rounded-xs bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change">India</button>
+                <button type="button" onclick="quickSearch(&#39;kovai-precision.in&#39;)" class="px-sm py-xs rounded-xs bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change">kovai-precision.in</button>
+              </div>
+
+              <!-- Separate Targeting vs Originating Infrastructure -->
+              <div class="flex flex-wrap items-center gap-xs" role="group" aria-label="Attribution Type Filter">
+                <button type="button" data-attr-filter="all" onclick="setAttributionFilter(&#39;all&#39;)" class="attr-btn px-md py-xs rounded-xs bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-label text-label-sm">All Signals</button>
+                <button type="button" data-attr-filter="targeting" onclick="setAttributionFilter(&#39;targeting&#39;)" class="attr-btn px-md py-xs rounded-xs bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface-variant dark:text-dark-on-surface-variant font-label text-label-sm">Targeting Regional Orgs</button>
+                <button type="button" data-attr-filter="originating" onclick="setAttributionFilter(&#39;originating&#39;)" class="attr-btn px-md py-xs rounded-xs bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface-variant dark:text-dark-on-surface-variant font-label text-label-sm">Originating Infrastructure</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Overview KPI Cards (5 Cards) -->
+          <section aria-label="Overview Statistics" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-lg items-stretch">
+            <!-- KPI 1 -->
+            <!-- COMPONENT: card-elevated -->
+            <article data-component-id="card-elevated" data-component-type="card" data-component-variant="outlined" class="h-full flex flex-col justify-between gap-md p-lg rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
+              <header class="flex items-center justify-between gap-sm">
+                <span class="font-label text-label-sm uppercase tracking-wider text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">Total Threat Reports</span>
+                <i data-lucide="file-warning" class="w-4 h-4 text-light-primary dark:text-dark-primary shrink-0" aria-hidden="true"></i>
+              </header>
+              <div class="flex items-baseline justify-between gap-sm">
+                <span id="kpi-reports" class="font-display text-display-lg-mobile lg:text-display-lg tabular-nums text-light-on-surface dark:text-dark-on-surface" data-design-text-token="display-lg">142</span>
+                <span class="font-mono text-mono-sm text-status-verified tabular-nums" data-design-text-token="mono-sm">+12% 30d</span>
+              </div>
+            </article>
+
+            <!-- KPI 2 -->
+            <article data-component-id="card-elevated" data-component-type="card" data-component-variant="outlined" class="h-full flex flex-col justify-between gap-md p-lg rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
+              <header class="flex items-center justify-between gap-sm">
+                <span class="font-label text-label-sm uppercase tracking-wider text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">Attack Techniques</span>
+                <i data-lucide="crosshair" class="w-4 h-4 text-light-primary dark:text-dark-primary shrink-0" aria-hidden="true"></i>
+              </header>
+              <div class="flex items-baseline justify-between gap-sm">
+                <span id="kpi-techniques" class="font-display text-display-lg-mobile lg:text-display-lg tabular-nums text-light-on-surface dark:text-dark-on-surface" data-design-text-token="display-lg">28</span>
+                <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums" data-design-text-token="mono-sm">MITRE v15</span>
+              </div>
+            </article>
+
+            <!-- KPI 3 -->
+            <article data-component-id="card-elevated" data-component-type="card" data-component-variant="outlined" class="h-full flex flex-col justify-between gap-md p-lg rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
+              <header class="flex items-center justify-between gap-sm">
+                <span class="font-label text-label-sm uppercase tracking-wider text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">Total IOCs</span>
+                <i data-lucide="fingerprint" class="w-4 h-4 text-light-primary dark:text-dark-primary shrink-0" aria-hidden="true"></i>
+              </header>
+              <div class="flex items-baseline justify-between gap-sm">
+                <span id="kpi-iocs" class="font-display text-display-lg-mobile lg:text-display-lg tabular-nums text-light-on-surface dark:text-dark-on-surface" data-design-text-token="display-lg">1,847</span>
+                <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums" data-design-text-token="mono-sm">IP/Dom/Hash</span>
+              </div>
+            </article>
+
+            <!-- KPI 4 -->
+            <article data-component-id="card-elevated" data-component-type="card" data-component-variant="outlined" class="h-full flex flex-col justify-between gap-md p-lg rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
+              <header class="flex items-center justify-between gap-sm">
+                <span class="font-label text-label-sm uppercase tracking-wider text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">Vulnerabilities</span>
+                <i data-lucide="bug" class="w-4 h-4 text-severity-high shrink-0" aria-hidden="true"></i>
+              </header>
+              <div class="flex items-baseline justify-between gap-sm">
+                <span id="kpi-cves" class="font-display text-display-lg-mobile lg:text-display-lg tabular-nums text-light-on-surface dark:text-dark-on-surface" data-design-text-token="display-lg">34</span>
+                <span class="font-mono text-mono-sm text-severity-high tabular-nums" data-design-text-token="mono-sm">11 Critical</span>
+              </div>
+            </article>
+
+            <!-- KPI 5 -->
+            <article data-component-id="card-elevated" data-component-type="card" data-component-variant="outlined" class="h-full flex flex-col justify-between gap-md p-lg rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
+              <header class="flex items-center justify-between gap-sm">
+                <span class="font-label text-label-sm uppercase tracking-wider text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">Active Campaigns</span>
+                <i data-lucide="activity" class="w-4 h-4 text-severity-critical shrink-0" aria-hidden="true"></i>
+              </header>
+              <div class="flex items-baseline justify-between gap-sm">
+                <span id="kpi-campaigns" class="font-display text-display-lg-mobile lg:text-display-lg tabular-nums text-light-on-surface dark:text-dark-on-surface" data-design-text-token="display-lg">9</span>
+                <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums" data-design-text-token="mono-sm">6 Target / 3 Orig</span>
+              </div>
+            </article>
+          </section>
+
+          <!-- Threat Analytics Grid (Row 1: Activity Over Time + Attack Categories Donut) -->
+          <section aria-label="Threat Analytics Charts" class="grid grid-cols-1 lg:grid-cols-12 gap-lg items-stretch">
+            <!-- Line Chart: Threat Activity Over Time (8 cols) -->
+            <article class="lg:col-span-8 flex flex-col justify-between gap-md p-lg rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
+              <header class="flex flex-wrap items-center justify-between gap-sm">
+                <div>
+                  <h2 class="font-headline text-headline-md text-light-on-surface dark:text-dark-on-surface" data-design-text-token="headline-md">Threat Activity Over Time</h2>
+                  <p class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="body-sm">Daily OTX pulse &amp; IOC sightings separated by regional targeting vs originating infrastructure</p>
+                </div>
+                <div class="flex items-center gap-lg font-mono text-mono-sm">
+                  <span class="flex items-center gap-xs text-light-on-surface dark:text-dark-on-surface"><span class="w-2.5 h-2.5 rounded-xs bg-status-verified inline-block"></span>Targeting Region</span>
+                  <span class="flex items-center gap-xs text-light-on-surface-variant dark:text-dark-on-surface-variant"><span class="w-2.5 h-2.5 rounded-xs bg-severity-high inline-block"></span>Originating Infra</span>
+                </div>
+              </header>
+              <div class="w-full overflow-x-auto">
+                <svg viewBox="0 0 680 210" class="w-full h-52" role="img" aria-label="30-day threat activity line chart">
+                  <!-- Grid lines -->
+                  <line x1="40" y1="20" x2="660" y2="20" stroke="#3C4A42" stroke-opacity="0.35" stroke-dasharray="3 3"></line>
+                  <line x1="40" y1="65" x2="660" y2="65" stroke="#3C4A42" stroke-opacity="0.35" stroke-dasharray="3 3"></line>
+                  <line x1="40" y1="110" x2="660" y2="110" stroke="#3C4A42" stroke-opacity="0.35" stroke-dasharray="3 3"></line>
+                  <line x1="40" y1="155" x2="660" y2="155" stroke="#3C4A42" stroke-opacity="0.6"></line>
+                  <!-- Y-axis labels -->
+                  <text x="8" y="24" fill="#86948A" font-size="11" font-family="Geist Mono">60</text>
+                  <text x="8" y="69" fill="#86948A" font-size="11" font-family="Geist Mono">40</text>
+                  <text x="8" y="114" fill="#86948A" font-size="11" font-family="Geist Mono">20</text>
+                  <text x="14" y="159" fill="#86948A" font-size="11" font-family="Geist Mono">0</text>
+                  <!-- Targeting Region Line (Emerald) -->
+                  <polyline fill="none" stroke="#10B981" stroke-width="2.2" points="40,132 102,118 164,124 226,95 288,105 350,74 412,86 474,52 536,64 598,40 660,48"></polyline>
+                  <!-- Originating Infra Line (Orange) -->
+                  <polyline fill="none" stroke="#F97316" stroke-width="2" stroke-dasharray="5 3" points="40,145 102,138 164,140 226,128 288,134 350,115 412,120 474,104 536,112 598,98 660,106"></polyline>
+                  <!-- Data points -->
+                  <circle cx="474" cy="52" r="4" fill="#10B981" stroke="#0B0F0D" stroke-width="1.5"></circle>
+                  <circle cx="598" cy="40" r="4" fill="#10B981" stroke="#0B0F0D" stroke-width="1.5"></circle>
+                  <circle cx="660" cy="48" r="4" fill="#10B981" stroke="#0B0F0D" stroke-width="1.5"></circle>
+                  <!-- X-axis dates -->
+                  <text x="40" y="182" fill="#86948A" font-size="11" font-family="Geist Mono">Nov 17</text>
+                  <text x="215" y="182" fill="#86948A" font-size="11" font-family="Geist Mono">Nov 27</text>
+                  <text x="400" y="182" fill="#86948A" font-size="11" font-family="Geist Mono">Dec 06</text>
+                  <text x="580" y="182" fill="#86948A" font-size="11" font-family="Geist Mono">Dec 16</text>
+                </svg>
+              </div>
+            </article>
+
+            <!-- Donut Chart: Attack Categories Distribution (4 cols) -->
+            <article class="lg:col-span-4 flex flex-col justify-between gap-md p-lg rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
+              <header>
+                <h2 class="font-headline text-headline-md text-light-on-surface dark:text-dark-on-surface" data-design-text-token="headline-md">Attack Categories</h2>
+                <p class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="body-sm">Distribution across 142 regional pulses</p>
+              </header>
+              <div class="flex items-center justify-center py-sm">
+                <svg viewBox="0 0 180 180" class="w-40 h-40" role="img" aria-label="Attack categories donut chart">
+                  <circle cx="90" cy="90" r="64" fill="none" stroke="#272B29" stroke-width="20"></circle>
+                  <!-- Phishing 38% -->
+                  <circle cx="90" cy="90" r="64" fill="none" stroke="#10B981" stroke-width="20" stroke-dasharray="152 402" stroke-dashoffset="0" transform="rotate(-90 90 90)"></circle>
+                  <!-- Malware / Loader 26% -->
+                  <circle cx="90" cy="90" r="64" fill="none" stroke="#F97316" stroke-width="20" stroke-dasharray="104 402" stroke-dashoffset="-152" transform="rotate(-90 90 90)"></circle>
+                  <!-- CVE Exploit 20% -->
+                  <circle cx="90" cy="90" r="64" fill="none" stroke="#EF4444" stroke-width="20" stroke-dasharray="80 402" stroke-dashoffset="-256" transform="rotate(-90 90 90)"></circle>
+                  <!-- Scanner / C2 16% -->
+                  <circle cx="90" cy="90" r="64" fill="none" stroke="#38BDF8" stroke-width="20" stroke-dasharray="66 402" stroke-dashoffset="-336" transform="rotate(-90 90 90)"></circle>
+                  <text x="90" y="86" text-anchor="middle" fill="#E0E3DF" font-size="22" font-weight="700" font-family="Space Grotesk">142</text>
+                  <text x="90" y="105" text-anchor="middle" fill="#86948A" font-size="11" font-family="Geist Mono">PULSES</text>
+                </svg>
+              </div>
+              <div class="grid grid-cols-2 gap-sm font-mono text-mono-sm tabular-nums">
+                <div class="flex items-center justify-between gap-xs"><span class="flex items-center gap-xs text-light-on-surface-variant dark:text-dark-on-surface-variant"><span class="w-2 h-2 rounded-xs bg-status-verified"></span>Phishing</span><span class="text-light-on-surface dark:text-dark-on-surface">38%</span></div>
+                <div class="flex items-center justify-between gap-xs"><span class="flex items-center gap-xs text-light-on-surface-variant dark:text-dark-on-surface-variant"><span class="w-2 h-2 rounded-xs bg-severity-high"></span>Malware</span><span class="text-light-on-surface dark:text-dark-on-surface">26%</span></div>
+                <div class="flex items-center justify-between gap-xs"><span class="flex items-center gap-xs text-light-on-surface-variant dark:text-dark-on-surface-variant"><span class="w-2 h-2 rounded-xs bg-severity-critical"></span>CVE Exploit</span><span class="text-light-on-surface dark:text-dark-on-surface">20%</span></div>
+                <div class="flex items-center justify-between gap-xs"><span class="flex items-center gap-xs text-light-on-surface-variant dark:text-dark-on-surface-variant"><span class="w-2 h-2 rounded-xs bg-severity-low"></span>C2 / Scan</span><span class="text-light-on-surface dark:text-dark-on-surface">16%</span></div>
+              </div>
+            </article>
+          </section>
+
+          <!-- Threat Analytics Grid (Row 2: MITRE ATT&CK Bar + Severity Distribution + Geographic Map) -->
+          <section aria-label="MITRE Severity and Geographic Analytics" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-12 gap-lg items-stretch">
+            <!-- MITRE ATT&CK Techniques Bar Chart (4 cols) -->
+            <article class="lg:col-span-4 flex flex-col justify-between gap-md p-lg rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
+              <header>
+                <h2 class="font-headline text-headline-md text-light-on-surface dark:text-dark-on-surface" data-design-text-token="headline-md">Top MITRE ATT&amp;CK</h2>
+                <p class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="body-sm">Most frequent techniques in regional pulses</p>
+              </header>
+              <div class="flex flex-col gap-md">
+                <div class="flex flex-col gap-xs">
+                  <div class="flex justify-between font-mono text-mono-sm tabular-nums"><span class="text-light-on-surface dark:text-dark-on-surface">T1566.001 Spearphishing</span><span class="text-light-primary dark:text-dark-primary">42</span></div>
+                  <div class="w-full h-2 rounded-xs bg-light-surface-container-high dark:bg-dark-surface-container-high overflow-hidden"><div class="h-full bg-status-verified" style="width: 88%"></div></div>
+                </div>
+                <div class="flex flex-col gap-xs">
+                  <div class="flex justify-between font-mono text-mono-sm tabular-nums"><span class="text-light-on-surface dark:text-dark-on-surface">T1190 Public-Facing Exploit</span><span class="text-light-primary dark:text-dark-primary">31</span></div>
+                  <div class="w-full h-2 rounded-xs bg-light-surface-container-high dark:bg-dark-surface-container-high overflow-hidden"><div class="h-full bg-status-verified" style="width: 65%"></div></div>
+                </div>
+                <div class="flex flex-col gap-xs">
+                  <div class="flex justify-between font-mono text-mono-sm tabular-nums"><span class="text-light-on-surface dark:text-dark-on-surface">T1059.001 PowerShell</span><span class="text-light-primary dark:text-dark-primary">24</span></div>
+                  <div class="w-full h-2 rounded-xs bg-light-surface-container-high dark:bg-dark-surface-container-high overflow-hidden"><div class="h-full bg-status-verified" style="width: 50%"></div></div>
+                </div>
+                <div class="flex flex-col gap-xs">
+                  <div class="flex justify-between font-mono text-mono-sm tabular-nums"><span class="text-light-on-surface dark:text-dark-on-surface">T1078 Valid Accounts</span><span class="text-light-primary dark:text-dark-primary">19</span></div>
+                  <div class="w-full h-2 rounded-xs bg-light-surface-container-high dark:bg-dark-surface-container-high overflow-hidden"><div class="h-full bg-status-verified" style="width: 40%"></div></div>
+                </div>
+                <div class="flex flex-col gap-xs">
+                  <div class="flex justify-between font-mono text-mono-sm tabular-nums"><span class="text-light-on-surface dark:text-dark-on-surface">T1071.001 Web Protocols C2</span><span class="text-light-primary dark:text-dark-primary">14</span></div>
+                  <div class="w-full h-2 rounded-xs bg-light-surface-container-high dark:bg-dark-surface-container-high overflow-hidden"><div class="h-full bg-status-verified" style="width: 30%"></div></div>
+                </div>
+              </div>
+            </article>
+
+            <!-- Threat Severity Distribution (4 cols) -->
+            <article class="lg:col-span-4 flex flex-col justify-between gap-md p-lg rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
+              <header>
+                <h2 class="font-headline text-headline-md text-light-on-surface dark:text-dark-on-surface" data-design-text-token="headline-md">Severity Distribution</h2>
+                <p class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="body-sm">Risk breakdown across active indicators</p>
+              </header>
+              <!-- Segmented bar -->
+              <div class="w-full h-3 rounded-xs overflow-hidden flex gap-xs">
+                <div class="bg-severity-critical h-full" style="width: 18%" title="Critical 18%"></div>
+                <div class="bg-severity-high h-full" style="width: 34%" title="High 34%"></div>
+                <div class="bg-severity-medium h-full" style="width: 31%" title="Medium 31%"></div>
+                <div class="bg-severity-low h-full" style="width: 17%" title="Low 17%"></div>
+              </div>
+              <div class="flex flex-col gap-sm font-mono text-mono-sm tabular-nums">
+                <div class="flex items-center justify-between p-sm rounded-xs bg-light-surface-container dark:bg-dark-surface-container">
+                  <span class="flex items-center gap-sm text-light-on-surface dark:text-dark-on-surface"><span class="w-2.5 h-2.5 rounded-xs bg-severity-critical"></span>Critical</span>
+                  <span class="text-light-on-surface dark:text-dark-on-surface">26 pulses (18%)</span>
+                </div>
+                <div class="flex items-center justify-between p-sm rounded-xs bg-light-surface-container dark:bg-dark-surface-container">
+                  <span class="flex items-center gap-sm text-light-on-surface dark:text-dark-on-surface"><span class="w-2.5 h-2.5 rounded-xs bg-severity-high"></span>High</span>
+                  <span class="text-light-on-surface dark:text-dark-on-surface">48 pulses (34%)</span>
+                </div>
+                <div class="flex items-center justify-between p-sm rounded-xs bg-light-surface-container dark:bg-dark-surface-container">
+                  <span class="flex items-center gap-sm text-light-on-surface dark:text-dark-on-surface"><span class="w-2.5 h-2.5 rounded-xs bg-severity-medium"></span>Medium</span>
+                  <span class="text-light-on-surface dark:text-dark-on-surface">44 pulses (31%)</span>
+                </div>
+                <div class="flex items-center justify-between p-sm rounded-xs bg-light-surface-container dark:bg-dark-surface-container">
+                  <span class="flex items-center gap-sm text-light-on-surface dark:text-dark-on-surface"><span class="w-2.5 h-2.5 rounded-xs bg-severity-low"></span>Low</span>
+                  <span class="text-light-on-surface dark:text-dark-on-surface">24 pulses (17%)</span>
+                </div>
+              </div>
+            </article>
+
+            <!-- Geographic Threat Map (4 cols) -->
+            <article class="md:col-span-2 lg:col-span-4 flex flex-col justify-between gap-md p-lg rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
+              <header class="flex items-center justify-between gap-sm">
+                <div>
+                  <h2 class="font-headline text-headline-md text-light-on-surface dark:text-dark-on-surface" data-design-text-token="headline-md">Geographic Threat Map</h2>
+                  <p class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="body-sm">South India &amp; Tamil Nadu telemetry clusters</p>
+                </div>
+                <span class="font-mono text-mono-sm text-light-primary dark:text-dark-primary" data-design-text-token="mono-sm">IN-TN</span>
+              </header>
+              <div class="relative w-full rounded-sm bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant p-md">
+                <svg viewBox="0 0 320 185" class="w-full h-44" role="img" aria-label="Geographic Threat Map focused on Coimbatore and Tamil Nadu">
+                  <!-- Subtle coordinate grid -->
+                  <line x1="0" y1="45" x2="320" y2="45" stroke="#272B29" stroke-width="1"></line>
+                  <line x1="0" y1="92" x2="320" y2="92" stroke="#272B29" stroke-width="1"></line>
+                  <line x1="0" y1="140" x2="320" y2="140" stroke="#272B29" stroke-width="1"></line>
+                  <line x1="80" y1="0" x2="80" y2="185" stroke="#272B29" stroke-width="1"></line>
+                  <line x1="160" y1="0" x2="160" y2="185" stroke="#272B29" stroke-width="1"></line>
+                  <line x1="240" y1="0" x2="240" y2="185" stroke="#272B29" stroke-width="1"></line>
+                  <!-- Stylized India / South Peninsula outline -->
+                  <path d="M135,16 L178,24 L208,52 L198,86 L174,122 L156,162 L138,166 L124,130 L108,88 L116,46 Z" fill="#1C201E" stroke="#3C4A42" stroke-width="1.5"></path>
+                  <!-- Telemetry arcs from external C2 to Coimbatore -->
+                  <path d="M38,44 Q90,70 140,136" fill="none" stroke="#EF4444" stroke-width="1.4" stroke-dasharray="4 3"></path>
+                  <path d="M272,56 Q215,92 140,136" fill="none" stroke="#F97316" stroke-width="1.4" stroke-dasharray="4 3"></path>
+                  <!-- City Nodes -->
+                  <circle cx="144" cy="96" r="4" fill="#38BDF8"></circle>
+                  <text x="152" y="99" fill="#BBCABF" font-size="10" font-family="Geist Mono">BLR</text>
+                  <circle cx="166" cy="120" r="5" fill="#F97316"></circle>
+                  <text x="174" y="123" fill="#BBCABF" font-size="10" font-family="Geist Mono">MAA</text>
+                  <!-- Active Focus: Coimbatore -->
+                  <circle cx="140" cy="136" r="10" fill="#10B981" fill-opacity="0.22" stroke="#10B981" stroke-width="1.5"></circle>
+                  <circle cx="140" cy="136" r="4" fill="#4EDEA3"></circle>
+                  <text x="68" y="152" fill="#4EDEA3" font-size="10" font-weight="600" font-family="Geist Mono">Coimbatore (CJB)</text>
+                  <!-- External Origin Nodes -->
+                  <circle cx="38" cy="44" r="3.5" fill="#EF4444"></circle>
+                  <text x="14" y="34" fill="#86948A" font-size="9" font-family="Geist Mono">Ext C2 (NL)</text>
+                  <circle cx="272" cy="56" r="3.5" fill="#F97316"></circle>
+                  <text x="234" y="46" fill="#86948A" font-size="9" font-family="Geist Mono">Ext Relay (SG)</text>
+                </svg>
+              </div>
+              <div class="flex items-center justify-between font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+                <span>Targeting CJB: 88 pulses</span>
+                <span>Originating IN-TN: 54 IPs</span>
+              </div>
+            </article>
+          </section>
+
+          <!-- Threat Intelligence Table -->
+          <section aria-label="Threat Intelligence Table" class="flex flex-col gap-md p-lg rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
+            <div class="flex flex-col md:flex-row md:items-center justify-between gap-md">
+              <div>
+                <h2 class="font-headline text-headline-md text-light-on-surface dark:text-dark-on-surface" data-design-text-token="headline-md">Regional Threat Pulses &amp; Reports</h2>
+                <p class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="body-sm">Click any pulse row to inspect IOCs, MITRE ATT&amp;CK mappings, CVEs, and location association evidence.</p>
+              </div>
+              <div class="flex flex-wrap items-center gap-sm">
+                <select id="severity-filter" aria-label="Filter by severity" onchange="applyRegionalFilters()" class="px-md py-xs rounded-sm bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-lg text-light-on-surface dark:text-dark-on-surface focus:border-light-primary dark:focus:border-dark-primary">
+                  <option value="all">All Severities</option>
+                  <option value="Critical">Critical</option>
+                  <option value="High">High</option>
+                  <option value="Medium">Medium</option>
+                  <option value="Low">Low</option>
+                </select>
+              </div>
+            </div>
+
+            <!-- Table Container -->
+            <div class="w-full overflow-x-auto rounded-sm border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest">
+              <!-- COMPONENT: table-interactive -->
+              <div data-component-id="table-interactive" data-component-type="table" data-component-variant="interactive" class="w-full">
+                <table class="w-full text-left border-collapse">
+                  <thead class="bg-light-surface-container dark:bg-dark-surface-container border-b border-light-outline-variant dark:border-dark-outline-variant">
+                    <tr>
+                      <th scope="col" onclick="sortTable(&#39;name&#39;)" class="cursor-pointer px-lg py-md text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface">
+                        <span class="font-label text-label-sm uppercase tracking-wider" data-design-text-token="label-sm">Threat / Pulse Name</span>
+                      </th>
+                      <th scope="col" onclick="sortTable(&#39;category&#39;)" class="cursor-pointer px-lg py-md text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface">
+                        <span class="font-label text-label-sm uppercase tracking-wider" data-design-text-token="label-sm">Category</span>
+                      </th>
+                      <th scope="col" onclick="sortTable(&#39;location&#39;)" class="cursor-pointer px-lg py-md text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface">
+                        <span class="font-label text-label-sm uppercase tracking-wider" data-design-text-token="label-sm">Location &amp; Type</span>
+                      </th>
+                      <th scope="col" class="px-lg py-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                        <span class="font-label text-label-sm uppercase tracking-wider" data-design-text-token="label-sm">Related Company</span>
+                      </th>
+                      <th scope="col" class="px-lg py-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                        <span class="font-label text-label-sm uppercase tracking-wider" data-design-text-token="label-sm">MITRE ATT&amp;CK ID</span>
+                      </th>
+                      <th scope="col" onclick="sortTable(&#39;severity&#39;)" class="cursor-pointer px-lg py-md text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface">
+                        <span class="font-label text-label-sm uppercase tracking-wider" data-design-text-token="label-sm">Severity</span>
+                      </th>
+                      <th scope="col" onclick="sortTable(&#39;updated&#39;)" class="cursor-pointer px-lg py-md text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface">
+                        <span class="font-label text-label-sm uppercase tracking-wider" data-design-text-token="label-sm">Last Updated</span>
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody id="threat-table-body" class="divide-y divide-light-outline-variant dark:divide-dark-outline-variant">
+                    <!-- Populated by ThreatIntelUI -->
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Pagination Footer -->
+            <div class="flex flex-wrap items-center justify-between gap-md pt-xs">
+              <span id="table-count-label" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums" data-design-text-token="mono-sm">Showing 1–5 of 5 pulses (Demo Data)</span>
+              <div class="flex items-center gap-xs">
+                <button type="button" id="prev-page-btn" onclick="changePage(-1)" class="px-md py-xs rounded-xs bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-sm text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high">Previous</button>
+                <button type="button" id="next-page-btn" onclick="changePage(1)" class="px-md py-xs rounded-xs bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-sm text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high">Next</button>
+              </div>
+            </div>
+          </section>
+
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <script>
+    /**
+     * ThreatIntelApiService
+     * Clean API service layer separated from UI components.
+     * Pre-configured for Go net/http + PostgreSQL backend endpoints:
+     *   GET /api/v1/pulses
+     *   GET /api/v1/indicators
+     *   GET /api/v1/threats
+     *   GET /api/v1/locations
+     *   GET /api/v1/analytics
+     */
+    const ThreatIntelApiService = (() => {
+      const BASE_URL = '/api/v1';
+
+      const DEMO_THREATS = [
+        {
+          id: 'OTX-2026-4418',
+          name: 'South India Industrial & Textile Supply-Chain Phishing',
+          category: 'Credential Phishing',
+          location: 'Coimbatore, Tamil Nadu, India',
+          attributionType: 'targeting',
+          confidence: 88,
+          relatedCompany: 'Kovai Precision CNC (Lure Keyword)',
+          mitreId: 'T1566.001',
+          severity: 'Critical',
+          updated: '2026-12-16 12:40 UTC'
+        },
+        {
+          id: 'OTX-2026-4402',
+          name: 'Compromised Regional VPS SSH Brute-Force Cluster',
+          category: 'Brute Force / Scanner',
+          location: 'Coimbatore, Tamil Nadu, India',
+          attributionType: 'originating',
+          confidence: 92,
+          relatedCompany: 'Regional ISP ASN-45820',
+          mitreId: 'T1110.001',
+          severity: 'High',
+          updated: '2026-12-16 09:15 UTC'
+        },
+        {
+          id: 'OTX-2026-4389',
+          name: 'VPN Gateway CVE-2024-3400 Exploitation Targeting Mfg',
+          category: 'Exploited CVE',
+          location: 'Tamil Nadu, India',
+          attributionType: 'targeting',
+          confidence: 81,
+          relatedCompany: 'Tamil Nadu Auto Components Sector',
+          mitreId: 'T1190',
+          severity: 'Critical',
+          updated: '2026-12-15 18:20 UTC'
+        },
+        {
+          id: 'OTX-2026-4371',
+          name: 'AgentTesla Stealer Campaign via GST Invoice Lures',
+          category: 'Malware / Loader',
+          location: 'Coimbatore, Tamil Nadu, India',
+          attributionType: 'targeting',
+          confidence: 76,
+          relatedCompany: 'Southern Textile Exporters (Keyword)',
+          mitreId: 'T1059.001',
+          severity: 'High',
+          updated: '2026-12-14 21:05 UTC'
+        },
+        {
+          id: 'OTX-2026-4350',
+          name: 'Cobalt Strike Relay Node Observed in Chennai Metro',
+          category: 'C2 Infrastructure',
+          location: 'Chennai, Tamil Nadu, India',
+          attributionType: 'originating',
+          confidence: 85,
+          relatedCompany: 'Cloud Hosting Subnet IN-MAA',
+          mitreId: 'T1071.001',
+          severity: 'Medium',
+          updated: '2026-12-13 14:50 UTC'
+        },
+        {
+          id: 'OTX-2026-4312',
+          name: 'Lookalike Domain Registration: kovai-precision.in',
+          category: 'Domain Spoofing',
+          location: 'Coimbatore, Tamil Nadu, India',
+          attributionType: 'targeting',
+          confidence: 90,
+          relatedCompany: 'kovai-precision.in (Typosquat)',
+          mitreId: 'T1583.001',
+          severity: 'Medium',
+          updated: '2026-12-12 07:30 UTC'
+        }
+      ];
+
+      async function fetchWithFallback(endpoint, fallbackData) {
+        try {
+          const res = await fetch(`${BASE_URL}${endpoint}`, { headers: { 'Accept': 'application/json' } });
+          if (!res.ok) throw new Error('Backend unavailable');
+          return await res.json();
+        } catch (_) {
+          return { demo: true, data: fallbackData };
+        }
+      }
+
+      return {
+        getPulses: (params = '') => fetchWithFallback(`/pulses${params}`, DEMO_THREATS),
+        getIndicators: (pulseId) => fetchWithFallback(`/indicators?pulse_id=${encodeURIComponent(pulseId)}`, []),
+        getThreats: (query) => fetchWithFallback(`/threats?q=${encodeURIComponent(query)}`, DEMO_THREATS),
+        getLocations: () => fetchWithFallback('/locations', ['Coimbatore, Tamil Nadu, India', 'Chennai, Tamil Nadu, India']),
+        getAnalytics: (region) => fetchWithFallback(`/analytics?region=${encodeURIComponent(region)}`, {})
+      };
+    })();
+
+    // UI State
+    let allThreats = [];
+    let filteredThreats = [];
+    let activeAttrFilter = 'all';
+    let sortKey = 'updated';
+    let sortAsc = false;
+    let currentPage = 1;
+    const pageSize = 5;
+
+    function toggleMobileSidebar(open) {
+      const sidebar = document.getElementById('app-sidebar');
+      const backdrop = document.getElementById('sidebar-backdrop');
+      if (open) {
+        sidebar.classList.remove('-translate-x-full');
+        backdrop.classList.remove('hidden');
+      } else {
+        sidebar.classList.add('-translate-x-full');
+        backdrop.classList.add('hidden');
+      }
+    }
+
+    function setAttributionFilter(filter) {
+      activeAttrFilter = filter;
+      document.querySelectorAll('.attr-btn').forEach(btn => {
+        const isSelected = btn.getAttribute('data-attr-filter') === filter;
+        if (isSelected) {
+          btn.className = 'attr-btn px-md py-xs rounded-xs bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-label text-label-sm';
+        } else {
+          btn.className = 'attr-btn px-md py-xs rounded-xs bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface-variant dark:text-dark-on-surface-variant font-label text-label-sm';
+        }
+      });
+      currentPage = 1;
+      applyRegionalFilters();
+    }
+
+    function quickSearch(term) {
+      document.getElementById('regional-search-input').value = term;
+      currentPage = 1;
+      applyRegionalFilters();
+    }
+
+    function severityBadgeHtml(sev) {
+      const map = {
+        Critical: 'bg-severity-critical text-on-severity-critical',
+        High: 'bg-severity-high text-on-severity-high',
+        Medium: 'bg-severity-medium text-on-severity-medium',
+        Low: 'bg-severity-low text-on-severity-low'
+      };
+      const cls = map[sev] || map.Low;
+      return `<span class="inline-flex items-center px-sm py-xs rounded-xs ${cls} font-mono text-mono-sm uppercase" data-design-text-token="mono-sm">${sev}</span>`;
+    }
+
+    function applyRegionalFilters() {
+      const regQuery = (document.getElementById('regional-search-input').value || '').trim().toLowerCase();
+      const globalQuery = (document.getElementById('global-search-input').value || '').trim().toLowerCase();
+      const sevFilter = document.getElementById('severity-filter').value;
+
+      filteredThreats = allThreats.filter(item => {
+        if (activeAttrFilter !== 'all' && item.attributionType !== activeAttrFilter) return false;
+        if (sevFilter !== 'all' && item.severity !== sevFilter) return false;
+        if (regQuery) {
+          const hay = `${item.location} ${item.relatedCompany} ${item.name}`.toLowerCase();
+          if (!hay.includes(regQuery)) return false;
+        }
+        if (globalQuery) {
+          const hay = `${item.id} ${item.name} ${item.category} ${item.mitreId} ${item.relatedCompany} ${item.location}`.toLowerCase();
+          if (!hay.includes(globalQuery)) return false;
+        }
+        return true;
+      });
+
+      filteredThreats.sort((a, b) => {
+        const va = String(a[sortKey] || '');
+        const vb = String(b[sortKey] || '');
+        return sortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
+      });
+
+      renderTable();
+    }
+
+    function sortTable(key) {
+      if (sortKey === key) {
+        sortAsc = !sortAsc;
+      } else {
+        sortKey = key;
+        sortAsc = true;
+      }
+      applyRegionalFilters();
+    }
+
+    function changePage(delta) {
+      const totalPages = Math.max(1, Math.ceil(filteredThreats.length / pageSize));
+      currentPage = Math.min(totalPages, Math.max(1, currentPage + delta));
+      renderTable();
+    }
+
+    function renderTable() {
+      const tbody = document.getElementById('threat-table-body');
+      const countLabel = document.getElementById('table-count-label');
+      const start = (currentPage - 1) * pageSize;
+      const pageItems = filteredThreats.slice(start, start + pageSize);
+
+      if (pageItems.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="7" class="px-lg py-xl text-center font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">No regional threat pulses match the current filter.</td></tr>`;
+        countLabel.textContent = 'Showing 0 of 0 pulses (Demo Data)';
+        return;
+      }
+
+      tbody.innerHTML = pageItems.map(item => {
+        const attrTag = item.attributionType === 'targeting'
+          ? `<span class="font-mono text-mono-sm text-status-verified">Targeting (${item.confidence}%)</span>`
+          : `<span class="font-mono text-mono-sm text-severity-high">Originating (${item.confidence}%)</span>`;
+        return `
+          <tr onclick="window.location.href='../threat-intelligence-detail/ThreatIntelligenceDetail.html?pulse=${encodeURIComponent(item.id)}'" class="cursor-pointer hover:bg-light-surface-container dark:hover:bg-dark-surface-container transition-colors duration-state-change ease-state-change">
+            <td class="px-lg py-md text-light-on-surface dark:text-dark-on-surface">
+              <div class="flex flex-col gap-xs">
+                <span class="font-title text-title-md text-light-on-surface dark:text-dark-on-surface" data-design-text-token="title-md">${item.name}</span>
+                <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">${item.id}</span>
+              </div>
+            </td>
+            <td class="px-lg py-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
+              <span class="font-body text-body-md" data-design-text-token="body-md">${item.category}</span>
+            </td>
+            <td class="px-lg py-md">
+              <div class="flex flex-col gap-xs">
+                <span class="font-body text-body-md text-light-on-surface dark:text-dark-on-surface" data-design-text-token="body-md">${item.location}</span>
+                ${attrTag}
+              </div>
+            </td>
+            <td class="px-lg py-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
+              <span class="font-body text-body-sm" data-design-text-token="body-sm">${item.relatedCompany}</span>
+            </td>
+            <td class="px-lg py-md text-light-primary dark:text-dark-primary">
+              <span class="font-mono text-mono-md tabular-nums" data-design-text-token="mono-md">${item.mitreId}</span>
+            </td>
+            <td class="px-lg py-md">${severityBadgeHtml(item.severity)}</td>
+            <td class="px-lg py-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
+              <span class="font-mono text-mono-sm tabular-nums" data-design-text-token="mono-sm">${item.updated}</span>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      const end = Math.min(start + pageSize, filteredThreats.length);
+      countLabel.textContent = `Showing ${start + 1}–${end} of ${filteredThreats.length} pulses (Demo Data)`;
+    }
+
+    function exportVisibleReport() {
+      const payload = JSON.stringify({ demo: true, region: document.getElementById('location-selector').value, pulses: filteredThreats }, null, 2);
+      try {
+        navigator.clipboard.writeText(payload);
+      } catch (_) {}
+    }
+
+    document.addEventListener('DOMContentLoaded', async () => {
+      if (window.lucide) lucide.createIcons();
+      const response = await ThreatIntelApiService.getPulses();
+      allThreats = response.data || [];
+      applyRegionalFilters();
+
+      document.getElementById('global-search-input').addEventListener('input', applyRegionalFilters);
+      document.getElementById('regional-search-input').addEventListener('input', applyRegionalFilters);
+      document.getElementById('location-selector').addEventListener('change', (e) => {
+        const val = e.target.value;
+        document.getElementById('active-region-label').textContent = val;
+        document.getElementById('regional-search-input').value = val === 'All Regions' ? '' : val.split(',')[0];
+        applyRegionalFilters();
+      });
+    });
+  </script>
+
+
+</body></html>
