@@ -8,6 +8,7 @@ import (
 )
 
 func TestCollectionResultError(t *testing.T) {
+
 	tests := []struct {
 		name       string
 		summary    services.CollectSummary
