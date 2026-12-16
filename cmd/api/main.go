@@ -110,11 +110,12 @@ func collectOnce(
 	fmt.Println("\nFetching pulses from AlienVault...")
 
 	summary, collectErr := pulseService.CollectWithCheckpoint(ctx, checkpointRepo, services.CheckpointCollectOptions{
-		Source:            repository.DefaultCheckpointSource,
-		Overlap:           cfg.CheckpointOverlap,
-		InitialRunTimeout: cfg.InitialRunTimeout,
-		RunTimeout:        cfg.RunTimeout,
-		SoftDeleteEnabled: cfg.SoftDeleteRemovedIndicators,
+		Source:              repository.DefaultCheckpointSource,
+		Overlap:             cfg.CheckpointOverlap,
+		InitialRunTimeout:   cfg.InitialRunTimeout,
+		RunTimeout:          cfg.RunTimeout,
+		SoftDeleteEnabled:   cfg.SoftDeleteRemovedIndicators,
+		InitialLookbackDays: cfg.InitialLookbackDays,
 		CollectOptions: services.CollectOptions{
 			TxTimeout: dbTxTimeout,
 			MaxPages:  cfg.MaxPages,

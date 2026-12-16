@@ -14,6 +14,7 @@ func TestLoad_Defaults(t *testing.T) {
 	t.Setenv("COLLECTION_INITIAL_RUN_TIMEOUT", "")
 	t.Setenv("COLLECTION_CHECKPOINT_OVERLAP", "")
 	t.Setenv("SOFT_DELETE_REMOVED_INDICATORS", "")
+	t.Setenv("OTX_INITIAL_LOOKBACK_DAYS", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -43,6 +44,9 @@ func TestLoad_Defaults(t *testing.T) {
 	if cfg.SoftDeleteRemovedIndicators != DefaultSoftDeleteRemovedIndicator {
 		t.Fatalf("expected default SoftDeleteRemovedIndicators %t, got %t", DefaultSoftDeleteRemovedIndicator, cfg.SoftDeleteRemovedIndicators)
 	}
+	if cfg.InitialLookbackDays != DefaultInitialLookbackDays {
+		t.Fatalf("expected default InitialLookbackDays %d, got %d", DefaultInitialLookbackDays, cfg.InitialLookbackDays)
+	}
 }
 
 func TestLoad_ValidOverrides(t *testing.T) {
@@ -54,6 +58,7 @@ func TestLoad_ValidOverrides(t *testing.T) {
 	t.Setenv("COLLECTION_INITIAL_RUN_TIMEOUT", "0s")
 	t.Setenv("COLLECTION_CHECKPOINT_OVERLAP", "2m")
 	t.Setenv("SOFT_DELETE_REMOVED_INDICATORS", "true")
+	t.Setenv("OTX_INITIAL_LOOKBACK_DAYS", "7")
 
 	cfg, err := Load()
 	if err != nil {
@@ -80,6 +85,9 @@ func TestLoad_ValidOverrides(t *testing.T) {
 	if !cfg.SoftDeleteRemovedIndicators {
 		t.Fatal("expected SoftDeleteRemovedIndicators=true")
 	}
+	if cfg.InitialLookbackDays != 7 {
+		t.Fatalf("expected InitialLookbackDays 7, got %d", cfg.InitialLookbackDays)
+	}
 }
 
 func TestLoad_ValidationErrors(t *testing.T) {
@@ -93,6 +101,7 @@ func TestLoad_ValidationErrors(t *testing.T) {
 		initialRunTimeout  string
 		checkpointOverlap  string
 		softDelete         string
+		initialLookback    string
 	}{
 		{name: "missing api key", apiKey: ""},
 		{name: "non-numeric page limit", apiKey: "k", pageLimit: "abc"},
@@ -111,6 +120,8 @@ func TestLoad_ValidationErrors(t *testing.T) {
 		{name: "invalid checkpoint overlap", apiKey: "k", checkpointOverlap: "bad"},
 		{name: "negative checkpoint overlap", apiKey: "k", checkpointOverlap: "-5s"},
 		{name: "invalid soft delete bool", apiKey: "k", softDelete: "maybe"},
+		{name: "invalid initial lookback days", apiKey: "k", initialLookback: "abc"},
+		{name: "negative initial lookback days", apiKey: "k", initialLookback: "-1"},
 	}
 
 	for _, tc := range tests {
@@ -123,6 +134,7 @@ func TestLoad_ValidationErrors(t *testing.T) {
 			t.Setenv("COLLECTION_INITIAL_RUN_TIMEOUT", tc.initialRunTimeout)
 			t.Setenv("COLLECTION_CHECKPOINT_OVERLAP", tc.checkpointOverlap)
 			t.Setenv("SOFT_DELETE_REMOVED_INDICATORS", tc.softDelete)
+			t.Setenv("OTX_INITIAL_LOOKBACK_DAYS", tc.initialLookback)
 
 			if _, err := Load(); err == nil {
 				t.Fatalf("expected validation error for %s", tc.name)

@@ -43,12 +43,13 @@ type CollectOptions struct {
 
 // CheckpointCollectOptions configures checkpointed incremental collection and run timeouts.
 type CheckpointCollectOptions struct {
-	Source            string
-	Overlap           time.Duration
-	InitialRunTimeout time.Duration
-	RunTimeout        time.Duration
-	SoftDeleteEnabled bool
-	CollectOptions    CollectOptions
+	Source              string
+	Overlap             time.Duration
+	InitialRunTimeout   time.Duration
+	RunTimeout          time.Duration
+	SoftDeleteEnabled   bool
+	InitialLookbackDays int
+	CollectOptions      CollectOptions
 }
 
 // CollectSummary reports counts across all pages processed in a collection run.
@@ -117,9 +118,15 @@ func (s *PulseService) CollectWithCheckpoint(
 		return CollectSummary{}, fmt.Errorf("load checkpoint: %w", err)
 	}
 
+	runStartedAt := time.Now().UTC()
 	collectOpts := opts.CollectOptions
 	isFullRun := cp == nil
-	if cp != nil {
+	if cp == nil {
+		if opts.InitialLookbackDays > 0 {
+			since := runStartedAt.Add(-time.Duration(opts.InitialLookbackDays) * 24 * time.Hour)
+			collectOpts.ModifiedSince = &since
+		}
+	} else {
 		if opts.SoftDeleteEnabled && !cp.SoftDeleteEnabled {
 			log.Println("SOFT_DELETE_REMOVED_INDICATORS enabled after previous checkpoint; running full collection to sync soft-deletes")
 			isFullRun = true
@@ -144,7 +151,6 @@ func (s *PulseService) CollectWithCheckpoint(
 		defer cancelRun()
 	}
 
-	runStartedAt := time.Now().UTC()
 	summary, collectErr := s.CollectPulses(runCtx, collectOpts)
 	if collectErr != nil || summary.PulsesFailed > 0 || summary.StoppedEarly {
 		return summary, collectErr
@@ -182,12 +188,14 @@ func (s *PulseService) CollectPulses(ctx context.Context, opts CollectOptions) (
 	visited := make(map[string]struct{})
 	seenPulses := make(map[string]seenPulseInfo)
 	pageURL := ""
+	runStart := time.Now()
 
 	for {
 		if err := ctx.Err(); err != nil {
 			return summary, err
 		}
 
+		pageStart := time.Now()
 		response, err := s.fetchAndParsePage(ctx, pageURL, opts.ModifiedSince)
 		if err != nil {
 			return summary, fmt.Errorf("fetch page %d: %w", summary.PagesFetched+1, err)
@@ -202,6 +210,14 @@ func (s *PulseService) CollectPulses(ctx context.Context, opts CollectOptions) (
 		if err := s.savePagePulses(ctx, txTimeout, response.Results, seenPulses, &summary, opts.OnPulseSaved); err != nil {
 			return summary, err
 		}
+
+		log.Printf(
+			"Completed page %d (%d pulses) in %s (total elapsed: %s)",
+			summary.PagesFetched,
+			len(response.Results),
+			time.Since(pageStart).Round(time.Millisecond),
+			time.Since(runStart).Round(time.Millisecond),
+		)
 
 		if response.Next == nil {
 			break

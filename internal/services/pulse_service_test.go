@@ -516,3 +516,105 @@ func TestCollectWithCheckpoint_LifecycleAndGuards(t *testing.T) {
 		t.Fatalf("run with failed pulse must not advance checkpoint: summary=%+v saveCalls=%d", summaryFail, cpRepo.saveCalls)
 	}
 }
+
+func TestCollectWithCheckpoint_InitialLookbackDays(t *testing.T) {
+	client := &fakePulseClient{
+		pages: map[string][]byte{
+			"": mustMarshalPage(t, 1, nil, models.Pulse{ID: "p1", Modified: "2026-12-16T07:00:00Z"}),
+		},
+	}
+	repo := &fakePulseRepo{}
+	cpRepo := &fakeCheckpointRepo{}
+	svc := NewPulseService(client, repo)
+
+	before := time.Now().UTC()
+	summary, err := svc.CollectWithCheckpoint(context.Background(), cpRepo, CheckpointCollectOptions{
+		Overlap:             5 * time.Minute,
+		InitialRunTimeout:   20 * time.Minute,
+		RunTimeout:          2 * time.Minute,
+		InitialLookbackDays: 7,
+	})
+	after := time.Now().UTC()
+
+	if err != nil {
+		t.Fatalf("CollectWithCheckpoint failed: %v", err)
+	}
+	if !summary.CheckpointUpdated || cpRepo.saveCalls != 1 {
+		t.Fatalf("expected checkpoint updated after initial lookback run, summary=%+v", summary)
+	}
+	if len(client.modifiedSince) != 1 || client.modifiedSince[0] == nil {
+		t.Fatalf("expected non-nil modifiedSince when InitialLookbackDays=7, got %+v", client.modifiedSince)
+	}
+	gotSince := *client.modifiedSince[0]
+	minExpected := before.Add(-7 * 24 * time.Hour)
+	maxExpected := after.Add(-7 * 24 * time.Hour)
+	if gotSince.Before(minExpected) || gotSince.After(maxExpected) {
+		t.Fatalf("modifiedSince=%v out of expected range [%v, %v]", gotSince, minExpected, maxExpected)
+	}
+	if !client.hasDeadline || time.Until(client.lastDeadline) < 15*time.Minute {
+		t.Fatalf("expected InitialRunTimeout (~20m) for initial lookback run, got deadline=%v", client.lastDeadline)
+	}
+
+	// Once checkpoint exists, InitialLookbackDays is ignored in favor of checkpoint - overlap.
+	savedCP := cpRepo.cp.LastModifiedSince
+	if _, err := svc.CollectWithCheckpoint(context.Background(), cpRepo, CheckpointCollectOptions{
+		Overlap:             5 * time.Minute,
+		InitialRunTimeout:   20 * time.Minute,
+		RunTimeout:          2 * time.Minute,
+		InitialLookbackDays: 7,
+	}); err != nil {
+		t.Fatalf("second CollectWithCheckpoint failed: %v", err)
+	}
+	wantNext := savedCP.Add(-5 * time.Minute)
+	if client.modifiedSince[1] == nil || !client.modifiedSince[1].Equal(wantNext) {
+		t.Fatalf("expected second run modifiedSince=%v, got %v", wantNext, client.modifiedSince[1])
+	}
+
+	// Capped initial lookback run must NOT advance checkpoint.
+	page2 := "https://otx.alienvault.com/api/v1/pulses/subscribed?page=2"
+	cappedClient := &fakePulseClient{
+		pages: map[string][]byte{
+			"": mustMarshalPage(t, 2, strPtr(page2), models.Pulse{ID: "p1"}),
+		},
+	}
+	freshCP := &fakeCheckpointRepo{}
+	cappedSvc := NewPulseService(cappedClient, repo)
+	cappedSummary, err := cappedSvc.CollectWithCheckpoint(context.Background(), freshCP, CheckpointCollectOptions{
+		InitialRunTimeout:   20 * time.Minute,
+		RunTimeout:          2 * time.Minute,
+		InitialLookbackDays: 7,
+		CollectOptions:      CollectOptions{MaxPages: 1},
+	})
+	if err != nil {
+		t.Fatalf("expected nil error on capped lookback run, got %v", err)
+	}
+	if !cappedSummary.StoppedEarly || cappedSummary.CheckpointUpdated || freshCP.saveCalls != 0 {
+		t.Fatalf("capped initial lookback run must not advance checkpoint: summary=%+v saveCalls=%d", cappedSummary, freshCP.saveCalls)
+	}
+}
+
+func TestCollectPulses_LogsPageNumberAndElapsed(t *testing.T) {
+	page2 := "https://otx.alienvault.com/api/v1/pulses/subscribed?page=2"
+	client := &fakePulseClient{
+		pages: map[string][]byte{
+			"":    mustMarshalPage(t, 2, strPtr(page2), models.Pulse{ID: "p1"}),
+			page2: mustMarshalPage(t, 2, nil, models.Pulse{ID: "p2"}),
+		},
+	}
+	repo := &fakePulseRepo{}
+	svc := NewPulseService(client, repo)
+
+	var logBuf bytes.Buffer
+	origWriter := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origWriter)
+
+	if _, err := svc.CollectPulses(context.Background(), CollectOptions{}); err != nil {
+		t.Fatalf("CollectPulses failed: %v", err)
+	}
+
+	logged := logBuf.String()
+	if !strings.Contains(logged, "Completed page 1 (1 pulses) in ") || !strings.Contains(logged, "Completed page 2 (1 pulses) in ") {
+		t.Fatalf("expected per-page elapsed logs for pages 1 and 2, got %q", logged)
+	}
+}

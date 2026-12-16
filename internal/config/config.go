@@ -23,6 +23,7 @@ const (
 	DefaultInitialRunTimeout          = 30 * time.Minute
 	DefaultCheckpointOverlap          = 5 * time.Minute
 	DefaultSoftDeleteRemovedIndicator = false
+	DefaultInitialLookbackDays        = 0
 )
 
 // Config holds validated collector configuration loaded from environment variables.
@@ -35,6 +36,7 @@ type Config struct {
 	InitialRunTimeout           time.Duration
 	CheckpointOverlap           time.Duration
 	SoftDeleteRemovedIndicators bool
+	InitialLookbackDays         int
 }
 
 // Load reads and validates collector configuration from .env (if present) and environment variables.
@@ -52,6 +54,7 @@ func Load() (Config, error) {
 		InitialRunTimeout:           DefaultInitialRunTimeout,
 		CheckpointOverlap:           DefaultCheckpointOverlap,
 		SoftDeleteRemovedIndicators: DefaultSoftDeleteRemovedIndicator,
+		InitialLookbackDays:         DefaultInitialLookbackDays,
 	}
 
 	if cfg.APIKey == "" {
@@ -130,6 +133,17 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("invalid SOFT_DELETE_REMOVED_INDICATORS %q: %w", rawSoftDelete, err)
 		}
 		cfg.SoftDeleteRemovedIndicators = softDelete
+	}
+
+	if rawLookback := strings.TrimSpace(os.Getenv("OTX_INITIAL_LOOKBACK_DAYS")); rawLookback != "" {
+		lookbackDays, err := strconv.Atoi(rawLookback)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid OTX_INITIAL_LOOKBACK_DAYS %q: %w", rawLookback, err)
+		}
+		if lookbackDays < 0 {
+			return Config{}, fmt.Errorf("OTX_INITIAL_LOOKBACK_DAYS must be >= 0, got %d", lookbackDays)
+		}
+		cfg.InitialLookbackDays = lookbackDays
 	}
 
 	return cfg, nil
