@@ -54,19 +54,21 @@ type CheckpointCollectOptions struct {
 
 // CollectSummary reports counts across all pages processed in a collection run.
 type CollectSummary struct {
-	TotalAvailable     int
-	PagesFetched       int
-	PulsesFetched      int
-	PulsesInserted     int
-	PulsesUpdated      int
-	PulsesUnchanged    int
-	PulsesDeduplicated int
-	PulsesSaved        int
-	PulsesFailed       int
-	IndicatorsSaved    int
-	IndicatorsPruned   int64
-	StoppedEarly       bool
-	CheckpointUpdated  bool
+	TotalAvailable            int
+	PagesFetched              int
+	PulsesFetched             int
+	PulsesInserted            int
+	PulsesUpdated             int
+	PulsesUnchanged           int
+	PulsesDeduplicated        int
+	PulsesSaved               int
+	PulsesFailed              int
+	IndicatorsSaved           int
+	IndicatorsPruned          int64
+	StoppedEarly              bool
+	CheckpointUpdated         bool
+	MetadataUnbackfilledCount int
+	MetadataUnbackfilledIDs   []string
 }
 
 type seenPulseInfo struct {
@@ -121,20 +123,46 @@ func (s *PulseService) CollectWithCheckpoint(
 	runStartedAt := time.Now().UTC()
 	collectOpts := opts.CollectOptions
 	isFullRun := cp == nil
+	backfillAttempted := false
+	backfillStore, hasBackfillStore := s.repo.(repository.MetadataBackfillStore)
+
 	if cp == nil {
 		if opts.InitialLookbackDays > 0 {
 			since := runStartedAt.Add(-time.Duration(opts.InitialLookbackDays) * 24 * time.Hour)
 			collectOpts.ModifiedSince = &since
 		}
 	} else {
+		overlap := opts.Overlap
+		if overlap < 0 {
+			overlap = 0
+		}
+
 		if opts.SoftDeleteEnabled && !cp.SoftDeleteEnabled {
 			log.Println("SOFT_DELETE_REMOVED_INDICATORS enabled after previous checkpoint; running full collection to sync soft-deletes")
 			isFullRun = true
-		} else {
-			overlap := opts.Overlap
-			if overlap < 0 {
-				overlap = 0
+			backfillAttempted = hasBackfillStore && !cp.MetadataBackfilled
+		} else if !cp.MetadataBackfilled && hasBackfillStore {
+			minModified, pendingCount, err := backfillStore.GetPendingMetadataBackfill(ctx)
+			if err != nil {
+				return CollectSummary{}, fmt.Errorf("check metadata backfill: %w", err)
 			}
+			if pendingCount > 0 {
+				isFullRun = true
+				backfillAttempted = true
+				since := cp.LastModifiedSince.Add(-overlap)
+				if minModified != nil {
+					oldestSince := minModified.Add(-overlap)
+					if oldestSince.Before(since) {
+						since = oldestSince
+					}
+				}
+				collectOpts.ModifiedSince = &since
+				log.Printf("Backfilling metadata for %d stored pulse(s) using modified_since=%s", pendingCount, since.Format(time.RFC3339))
+			} else {
+				since := cp.LastModifiedSince.Add(-overlap)
+				collectOpts.ModifiedSince = &since
+			}
+		} else {
 			since := cp.LastModifiedSince.Add(-overlap)
 			collectOpts.ModifiedSince = &since
 		}
@@ -158,10 +186,28 @@ func (s *PulseService) CollectWithCheckpoint(
 
 	saveCtx, cancelSave := context.WithTimeout(ctx, checkpointPersistTimeout)
 	defer cancelSave()
+
+	if backfillAttempted {
+		unbackfilledIDs, unbackfilledTotal, err := backfillStore.ListUnbackfilledPulses(saveCtx, 20)
+		if err != nil {
+			return summary, fmt.Errorf("verify metadata backfill: %w", err)
+		}
+		summary.MetadataUnbackfilledCount = unbackfilledTotal
+		summary.MetadataUnbackfilledIDs = unbackfilledIDs
+		if unbackfilledTotal > 0 {
+			log.Printf(
+				"Warning: metadata backfill could not update %d stored pulse(s) (deleted/unsubscribed upstream or NULL modified): %v",
+				unbackfilledTotal,
+				unbackfilledIDs,
+			)
+		}
+	}
+
 	if err := cpRepo.SaveCheckpoint(saveCtx, repository.Checkpoint{
-		Source:            source,
-		LastModifiedSince: runStartedAt,
-		SoftDeleteEnabled: opts.SoftDeleteEnabled,
+		Source:             source,
+		LastModifiedSince:  runStartedAt,
+		SoftDeleteEnabled:  opts.SoftDeleteEnabled,
+		MetadataBackfilled: true,
 	}); err != nil {
 		return summary, fmt.Errorf("save checkpoint: %w", err)
 	}

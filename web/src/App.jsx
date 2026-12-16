@@ -2,10 +2,20 @@ import { useEffect, useState } from "react";
 import {
   fetchHealth,
   fetchPulse,
+  fetchPulseFilters,
   fetchPulseIndicators,
   fetchPulses,
   lookupIndicator,
 } from "./api.js";
+
+const EMPTY_FILTERS = {
+  tag: "",
+  country: "",
+  industry: "",
+  indicatorType: "",
+  modifiedFrom: "",
+  modifiedTo: "",
+};
 
 function formatTimestamp(ts) {
   if (!ts) return "—";
@@ -48,18 +58,52 @@ function PaginationBar({ total, limit, offset, onPageChange }) {
   );
 }
 
-function PulseListView({ limit, offset, onLimitChange, onOffsetChange, onSelectPulse }) {
+function PulseListView({
+  limit,
+  offset,
+  filters,
+  onLimitChange,
+  onOffsetChange,
+  onFilterChange,
+  onClearFilters,
+  onSelectPulse,
+}) {
   const [state, setState] = useState({
     loading: true,
     error: "",
     data: { results: [], total: 0, limit, offset },
   });
+  const [filterOpts, setFilterOpts] = useState({
+    loading: true,
+    error: "",
+    data: { tags: [], countries: [], industries: [], indicator_types: [] },
+  });
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setFilterOpts((prev) => ({ ...prev, loading: true, error: "" }));
+
+    fetchPulseFilters(controller.signal)
+      .then((data) => {
+        setFilterOpts({ loading: false, error: "", data });
+      })
+      .catch((err) => {
+        if (err.name === "AbortError") return;
+        setFilterOpts((prev) => ({
+          ...prev,
+          loading: false,
+          error: err.message || "Failed to load filter options",
+        }));
+      });
+
+    return () => controller.abort();
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
     setState((prev) => ({ ...prev, loading: true, error: "" }));
 
-    fetchPulses({ limit, offset, signal: controller.signal })
+    fetchPulses({ limit, offset, filters, signal: controller.signal })
       .then((data) => {
         setState({ loading: false, error: "", data });
       })
@@ -73,7 +117,16 @@ function PulseListView({ limit, offset, onLimitChange, onOffsetChange, onSelectP
       });
 
     return () => controller.abort();
-  }, [limit, offset]);
+  }, [limit, offset, filters]);
+
+  const hasActiveFilters = Boolean(
+    filters.tag ||
+      filters.country ||
+      filters.industry ||
+      filters.indicatorType ||
+      filters.modifiedFrom ||
+      filters.modifiedTo,
+  );
 
   return (
     <section className="panel">
@@ -94,12 +147,119 @@ function PulseListView({ limit, offset, onLimitChange, onOffsetChange, onSelectP
         </div>
       </div>
 
+      <div className="filter-grid">
+        <label className="filter-field">
+          <span>Tag</span>
+          <select
+            className="select"
+            value={filters.tag}
+            onChange={(e) => onFilterChange("tag", e.target.value)}
+          >
+            <option value="">All tags</option>
+            {filterOpts.data.tags.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.value} ({opt.count})
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="filter-field">
+          <span>Country</span>
+          <select
+            className="select"
+            value={filters.country}
+            onChange={(e) => onFilterChange("country", e.target.value)}
+          >
+            <option value="">All countries</option>
+            {filterOpts.data.countries.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.value} ({opt.count})
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="filter-field">
+          <span>Industry</span>
+          <select
+            className="select"
+            value={filters.industry}
+            onChange={(e) => onFilterChange("industry", e.target.value)}
+          >
+            <option value="">All industries</option>
+            {filterOpts.data.industries.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.value} ({opt.count})
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="filter-field">
+          <span>Indicator Type</span>
+          <select
+            className="select"
+            value={filters.indicatorType}
+            onChange={(e) => onFilterChange("indicatorType", e.target.value)}
+          >
+            <option value="">All types</option>
+            {filterOpts.data.indicator_types.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.value} ({opt.count})
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="filter-field">
+          <span>Modified From</span>
+          <input
+            type="date"
+            className="input"
+            value={filters.modifiedFrom}
+            onChange={(e) => onFilterChange("modifiedFrom", e.target.value)}
+          />
+        </label>
+
+        <label className="filter-field">
+          <span>Modified To</span>
+          <input
+            type="date"
+            className="input"
+            value={filters.modifiedTo}
+            onChange={(e) => onFilterChange("modifiedTo", e.target.value)}
+          />
+        </label>
+
+        <div className="filter-actions">
+          <button
+            type="button"
+            className="btn"
+            disabled={!hasActiveFilters}
+            onClick={onClearFilters}
+          >
+            Clear Filters
+          </button>
+        </div>
+      </div>
+
+      {filterOpts.error && (
+        <p className="filter-warning">
+          Filter options unavailable: {filterOpts.error}
+        </p>
+      )}
+
       {state.loading && <div className="status-box">Loading pulses...</div>}
       {!state.loading && state.error && (
         <div className="status-box status-error">{state.error}</div>
       )}
       {!state.loading && !state.error && state.data.results.length === 0 && (
-        <div className="status-box">No pulses stored yet.</div>
+        <div className="status-box">
+          {hasActiveFilters
+            ? "No pulses matched the active filters."
+            : "No pulses stored yet."}
+        </div>
       )}
       {!state.loading && !state.error && state.data.results.length > 0 && (
         <>
@@ -146,6 +306,25 @@ function PulseListView({ limit, offset, onLimitChange, onOffsetChange, onSelectP
         </>
       )}
     </section>
+  );
+}
+
+function BadgeGroup({ label, items }) {
+  return (
+    <div>
+      <div className="meta-label">{label}</div>
+      {!items || items.length === 0 ? (
+        <div className="meta-value">—</div>
+      ) : (
+        <div className="badge-list">
+          {items.map((item) => (
+            <span key={item} className="meta-badge">
+              {item}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -238,6 +417,10 @@ function PulseDetailView({ pulseId, backLabel, onBack }) {
               <div className="meta-value">{pulseState.pulse.author_name || "—"}</div>
             </div>
             <div>
+              <div className="meta-label">Adversary</div>
+              <div className="meta-value">{pulseState.pulse.adversary || "—"}</div>
+            </div>
+            <div>
               <div className="meta-label">TLP</div>
               <div className="meta-value">
                 <span className="tlp-badge">{pulseState.pulse.tlp || "none"}</span>
@@ -256,6 +439,20 @@ function PulseDetailView({ pulseId, backLabel, onBack }) {
           <p className="description">
             {pulseState.pulse.description || "No description provided."}
           </p>
+
+          <div className="detail-meta-sections">
+            <BadgeGroup label="Tags" items={pulseState.pulse.tags} />
+            <BadgeGroup
+              label="Targeted Countries"
+              items={pulseState.pulse.targeted_countries}
+            />
+            <BadgeGroup label="Industries" items={pulseState.pulse.industries} />
+            <BadgeGroup
+              label="Malware Families"
+              items={pulseState.pulse.malware_families}
+            />
+            <BadgeGroup label="MITRE ATT&CK IDs" items={pulseState.pulse.attack_ids} />
+          </div>
 
           <div className="panel-header">
             <h2>Active Indicators</h2>
@@ -492,9 +689,10 @@ export default function App() {
   const [returnScreen, setReturnScreen] = useState("pulses");
   const [selectedPulseId, setSelectedPulseId] = useState("");
 
-  // Preserved Pulse List pagination state.
+  // Preserved Pulse List pagination and filter state.
   const [pulseLimit, setPulseLimit] = useState(20);
   const [pulseOffset, setPulseOffset] = useState(0);
+  const [pulseFilters, setPulseFilters] = useState(EMPTY_FILTERS);
 
   // Preserved Indicator Search query and pagination state.
   const [searchInput, setSearchInput] = useState("");
@@ -525,6 +723,16 @@ export default function App() {
     setSelectedPulseId(pulseId);
     setReturnScreen(fromScreen);
     setScreen("pulse-detail");
+  }
+
+  function handleFilterChange(field, value) {
+    setPulseFilters((prev) => ({ ...prev, [field]: value }));
+    setPulseOffset(0);
+  }
+
+  function handleClearFilters() {
+    setPulseFilters(EMPTY_FILTERS);
+    setPulseOffset(0);
   }
 
   const healthClass =
@@ -569,11 +777,14 @@ export default function App() {
           <PulseListView
             limit={pulseLimit}
             offset={pulseOffset}
+            filters={pulseFilters}
             onLimitChange={(nextLimit) => {
               setPulseLimit(nextLimit);
               setPulseOffset(0);
             }}
             onOffsetChange={setPulseOffset}
+            onFilterChange={handleFilterChange}
+            onClearFilters={handleClearFilters}
             onSelectPulse={(id) => openPulseDetail(id, "pulses")}
           />
         )}

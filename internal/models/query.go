@@ -4,14 +4,44 @@ import "time"
 
 // PulseRecord represents a stored OTX pulse returned by the REST API.
 type PulseRecord struct {
-	ID             string     `json:"id"`
-	Name           string     `json:"name"`
-	Description    string     `json:"description"`
-	AuthorName     string     `json:"author_name"`
-	TLP            string     `json:"tlp"`
-	Created        *time.Time `json:"created"`
-	Modified       *time.Time `json:"modified"`
-	IndicatorCount int        `json:"indicator_count"`
+	ID                string     `json:"id"`
+	Name              string     `json:"name"`
+	Description       string     `json:"description"`
+	AuthorName        string     `json:"author_name"`
+	TLP               string     `json:"tlp"`
+	Created           *time.Time `json:"created"`
+	Modified          *time.Time `json:"modified"`
+	IndicatorCount    int        `json:"indicator_count"`
+	Tags              []string   `json:"tags"`
+	TargetedCountries []string   `json:"targeted_countries"`
+	Industries        []string   `json:"industries"`
+	MalwareFamilies   []string   `json:"malware_families"`
+	AttackIDs         []string   `json:"attack_ids"`
+	Adversary         string     `json:"adversary"`
+}
+
+// PulseFilterParams holds validated optional filters for GET /api/v1/pulses.
+type PulseFilterParams struct {
+	Tag           string
+	Country       string
+	Industry      string
+	IndicatorType string
+	ModifiedFrom  *time.Time
+	ModifiedTo    *time.Time
+}
+
+// FilterOption represents a normalized filter value and the number of matching pulses.
+type FilterOption struct {
+	Value string `json:"value"`
+	Count int    `json:"count"`
+}
+
+// PulseFilterOptions lists available pulse filter values with pulse counts.
+type PulseFilterOptions struct {
+	Tags           []FilterOption `json:"tags"`
+	Countries      []FilterOption `json:"countries"`
+	Industries     []FilterOption `json:"industries"`
+	IndicatorTypes []FilterOption `json:"indicator_types"`
 }
 
 // IndicatorRecord represents an active stored indicator returned by the REST API.

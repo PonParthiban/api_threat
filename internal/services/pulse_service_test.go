@@ -618,3 +618,112 @@ func TestCollectPulses_LogsPageNumberAndElapsed(t *testing.T) {
 		t.Fatalf("expected per-page elapsed logs for pages 1 and 2, got %q", logged)
 	}
 }
+
+type fakeBackfillPulseRepo struct {
+	fakePulseRepo
+	minModified      *time.Time
+	pendingCount     int
+	unbackfilledIDs  []string
+	unbackfilledCnt  int
+	backfillErr      error
+	listUnbackfilled int
+}
+
+func (f *fakeBackfillPulseRepo) GetPendingMetadataBackfill(ctx context.Context) (*time.Time, int, error) {
+	if f.backfillErr != nil {
+		return nil, 0, f.backfillErr
+	}
+	return f.minModified, f.pendingCount, nil
+}
+
+func (f *fakeBackfillPulseRepo) ListUnbackfilledPulses(ctx context.Context, limit int) ([]string, int, error) {
+	f.listUnbackfilled++
+	return f.unbackfilledIDs, f.unbackfilledCnt, nil
+}
+
+func TestCollectWithCheckpoint_MetadataBackfillAndFailureGuards(t *testing.T) {
+	oldest := time.Date(2026, 1, 10, 0, 0, 0, 0, time.UTC)
+	cpTime := time.Date(2026, 12, 16, 7, 0, 0, 0, time.UTC)
+
+	client := &fakePulseClient{
+		pages: map[string][]byte{
+			"": mustMarshalPage(t, 1, nil, models.Pulse{ID: "p1", Modified: "2026-01-10T01:00:00Z"}),
+		},
+	}
+
+	// 1. Failed / interrupted / capped backfill must NOT mark MetadataBackfilled complete.
+	cpRepoFail := &fakeCheckpointRepo{
+		cp: &repository.Checkpoint{
+			Source:             repository.DefaultCheckpointSource,
+			LastModifiedSince:  cpTime,
+			MetadataBackfilled: false,
+		},
+	}
+	backfillFailRepo := &fakeBackfillPulseRepo{
+		fakePulseRepo: fakePulseRepo{fail: map[string]error{"p1": errors.New("db outage")}},
+		minModified:   &oldest,
+		pendingCount:  2,
+	}
+	svcFail := NewPulseService(client, backfillFailRepo)
+	sumFail, err := svcFail.CollectWithCheckpoint(context.Background(), cpRepoFail, CheckpointCollectOptions{
+		Overlap:           5 * time.Minute,
+		InitialRunTimeout: 20 * time.Minute,
+		RunTimeout:        2 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("expected nil collectErr with pulse failure, got %v", err)
+	}
+	if sumFail.CheckpointUpdated || cpRepoFail.cp.MetadataBackfilled || cpRepoFail.saveCalls != 0 {
+		t.Fatalf("failed backfill must NOT mark checkpoint complete: sum=%+v cp=%+v", sumFail, cpRepoFail.cp)
+	}
+
+	// Capped backfill (MaxPages) also must NOT mark MetadataBackfilled complete.
+	page2 := "https://otx.alienvault.com/api/v1/pulses/subscribed?page=2"
+	cappedClient := &fakePulseClient{
+		pages: map[string][]byte{
+			"": mustMarshalPage(t, 2, strPtr(page2), models.Pulse{ID: "p1"}),
+		},
+	}
+	backfillOKRepo := &fakeBackfillPulseRepo{
+		minModified:     &oldest,
+		pendingCount:    2,
+		unbackfilledIDs: []string{"p-deleted-upstream"},
+		unbackfilledCnt: 1,
+	}
+	svcCapped := NewPulseService(cappedClient, backfillOKRepo)
+	sumCapped, err := svcCapped.CollectWithCheckpoint(context.Background(), cpRepoFail, CheckpointCollectOptions{
+		Overlap:           5 * time.Minute,
+		InitialRunTimeout: 20 * time.Minute,
+		RunTimeout:        2 * time.Minute,
+		CollectOptions:    CollectOptions{MaxPages: 1},
+	})
+	if err != nil {
+		t.Fatalf("expected nil error on capped backfill, got %v", err)
+	}
+	if !sumCapped.StoppedEarly || sumCapped.CheckpointUpdated || cpRepoFail.cp.MetadataBackfilled {
+		t.Fatalf("capped backfill must NOT mark checkpoint complete: sum=%+v cp=%+v", sumCapped, cpRepoFail.cp)
+	}
+
+	// 2. Successful uncapped backfill uses modified_since = oldest - overlap,
+	// reports any unbackfilled pulses, and marks MetadataBackfilled = true.
+	client.modifiedSince = nil
+	svcOK := NewPulseService(client, backfillOKRepo)
+	sumOK, err := svcOK.CollectWithCheckpoint(context.Background(), cpRepoFail, CheckpointCollectOptions{
+		Overlap:           5 * time.Minute,
+		InitialRunTimeout: 20 * time.Minute,
+		RunTimeout:        2 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("successful backfill failed: %v", err)
+	}
+	wantSince := oldest.Add(-5 * time.Minute)
+	if len(client.modifiedSince) != 1 || client.modifiedSince[0] == nil || !client.modifiedSince[0].Equal(wantSince) {
+		t.Fatalf("expected backfill modified_since=%v (oldest - overlap), got %+v", wantSince, client.modifiedSince)
+	}
+	if !sumOK.CheckpointUpdated || !cpRepoFail.cp.MetadataBackfilled {
+		t.Fatalf("expected checkpoint updated with MetadataBackfilled=true, sum=%+v cp=%+v", sumOK, cpRepoFail.cp)
+	}
+	if sumOK.MetadataUnbackfilledCount != 1 || len(sumOK.MetadataUnbackfilledIDs) != 1 || sumOK.MetadataUnbackfilledIDs[0] != "p-deleted-upstream" {
+		t.Fatalf("expected unbackfilled pulses reported in summary, got %+v", sumOK)
+	}
+}

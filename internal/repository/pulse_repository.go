@@ -54,6 +54,12 @@ type PulseRepository interface {
 	SavePulseWithResult(ctx context.Context, pulse models.Pulse) (PulseSaveResult, error)
 }
 
+// MetadataBackfillStore inspects stored pulses that do not yet have metadata_hash populated.
+type MetadataBackfillStore interface {
+	GetPendingMetadataBackfill(ctx context.Context) (minModified *time.Time, pendingCount int, err error)
+	ListUnbackfilledPulses(ctx context.Context, limit int) (ids []string, total int, err error)
+}
+
 // PostgresPulseRepository persists pulses and indicators using PostgreSQL transactions.
 type PostgresPulseRepository struct {
 	db                          TxBeginner
@@ -61,10 +67,11 @@ type PostgresPulseRepository struct {
 }
 
 var (
-	_ DBTX            = (*pgxpool.Pool)(nil)
-	_ DBTX            = (pgx.Tx)(nil)
-	_ TxBeginner      = (*pgxpool.Pool)(nil)
-	_ PulseRepository = (*PostgresPulseRepository)(nil)
+	_ DBTX                  = (*pgxpool.Pool)(nil)
+	_ DBTX                  = (pgx.Tx)(nil)
+	_ TxBeginner            = (*pgxpool.Pool)(nil)
+	_ PulseRepository       = (*PostgresPulseRepository)(nil)
+	_ MetadataBackfillStore = (*PostgresPulseRepository)(nil)
 )
 
 // NewPulseRepository constructs a PostgresPulseRepository backed by db with soft-deletion off by default.
@@ -151,6 +158,62 @@ func InsertPulse(ctx context.Context, db DBTX, pulse models.Pulse) error {
 	return err
 }
 
+// GetPendingMetadataBackfill returns the oldest non-NULL modified timestamp and count
+// of stored pulses that do not yet have metadata_hash populated.
+func (r *PostgresPulseRepository) GetPendingMetadataBackfill(ctx context.Context) (*time.Time, int, error) {
+	if r == nil || r.db == nil {
+		return nil, 0, errors.New("pulse repository database pool is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var minMod *time.Time
+	var count int
+	err := r.db.QueryRow(
+		ctx,
+		`SELECT MIN(modified), COUNT(*) FROM public.pulses WHERE metadata_hash IS NULL`,
+	).Scan(&minMod, &count)
+	if err != nil {
+		return nil, 0, fmt.Errorf("query pending metadata backfill: %w", err)
+	}
+	return minMod, count, nil
+}
+
+// ListUnbackfilledPulses returns the total count and up to limit IDs of pulses still missing metadata_hash.
+func (r *PostgresPulseRepository) ListUnbackfilledPulses(ctx context.Context, limit int) ([]string, int, error) {
+	if r == nil || r.db == nil {
+		return nil, 0, errors.New("pulse repository database pool is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+
+	var total int
+	var ids []string
+	err := r.db.QueryRow(
+		ctx,
+		`
+		SELECT
+			COUNT(*),
+			COALESCE(ARRAY(SELECT id FROM public.pulses WHERE metadata_hash IS NULL ORDER BY id LIMIT $1), '{}')
+		FROM public.pulses
+		WHERE metadata_hash IS NULL
+		`,
+		limit,
+	).Scan(&total, &ids)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list unbackfilled pulses: %w", err)
+	}
+	if ids == nil {
+		ids = make([]string, 0)
+	}
+	return ids, total, nil
+}
+
 func upsertPulse(ctx context.Context, db DBTX, pulse models.Pulse, indicatorsHash string) (PulseSaveOutcome, error) {
 	if db == nil {
 		return "", errors.New("database executor is nil")
@@ -159,12 +222,21 @@ func upsertPulse(ctx context.Context, db DBTX, pulse models.Pulse, indicatorsHas
 		ctx = context.Background()
 	}
 
+	tags := normalizeStringSlice(pulse.Tags)
+	countries := normalizeStringSlice(pulse.TargetedCountries)
+	industries := normalizeStringSlice(pulse.Industries)
+	malware := normalizeStringSlice(pulse.MalwareFamilies)
+	attackIDs := normalizeStringSlice(pulse.AttackIDs)
+	adversary := strings.TrimSpace(pulse.Adversary)
+	metadataHash := computeMetadataHash(tags, countries, industries, malware, attackIDs, adversary)
+
 	query := `
 		INSERT INTO pulses (
 			id, name, description, author_name,
-			tlp, created, modified, indicators_hash
+			tlp, created, modified, indicators_hash,
+			tags, targeted_countries, industries, malware_families, attack_ids, adversary, metadata_hash
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
 		ON CONFLICT (id)
 		DO UPDATE SET
 			name = EXCLUDED.name,
@@ -172,7 +244,14 @@ func upsertPulse(ctx context.Context, db DBTX, pulse models.Pulse, indicatorsHas
 			author_name = EXCLUDED.author_name,
 			tlp = EXCLUDED.tlp,
 			modified = EXCLUDED.modified,
-			indicators_hash = EXCLUDED.indicators_hash
+			indicators_hash = EXCLUDED.indicators_hash,
+			tags = EXCLUDED.tags,
+			targeted_countries = EXCLUDED.targeted_countries,
+			industries = EXCLUDED.industries,
+			malware_families = EXCLUDED.malware_families,
+			attack_ids = EXCLUDED.attack_ids,
+			adversary = EXCLUDED.adversary,
+			metadata_hash = EXCLUDED.metadata_hash
 		WHERE
 			(pulses.modified IS NULL AND EXCLUDED.modified IS NOT NULL)
 			OR (pulses.modified IS NOT NULL AND EXCLUDED.modified IS NOT NULL AND pulses.modified < EXCLUDED.modified)
@@ -184,6 +263,7 @@ func upsertPulse(ctx context.Context, db DBTX, pulse models.Pulse, indicatorsHas
 					OR pulses.author_name IS DISTINCT FROM EXCLUDED.author_name
 					OR pulses.tlp IS DISTINCT FROM EXCLUDED.tlp
 					OR pulses.indicators_hash IS DISTINCT FROM EXCLUDED.indicators_hash
+					OR pulses.metadata_hash IS DISTINCT FROM EXCLUDED.metadata_hash
 				)
 			)
 		RETURNING (xmax = 0)
@@ -201,6 +281,13 @@ func upsertPulse(ctx context.Context, db DBTX, pulse models.Pulse, indicatorsHas
 		nullableTimestamp(pulse.Created),
 		nullableTimestamp(pulse.Modified),
 		indicatorsHash,
+		tags,
+		countries,
+		industries,
+		malware,
+		attackIDs,
+		adversary,
+		metadataHash,
 	).Scan(&inserted)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -335,6 +422,48 @@ func computeIndicatorsHash(indicators []models.Indicator, softDelete bool) strin
 	for _, ind := range sorted {
 		_, _ = fmt.Fprintf(h, "%d\x00%s\x00%s\x00%t\n", ind.ID, ind.Indicator, ind.Type, ind.IsActive == 1)
 	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func normalizeStringSlice(items []string) []string {
+	if len(items) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		key := strings.ToLower(trimmed)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func computeMetadataHash(tags, countries, industries, malware, attackIDs []string, adversary string) string {
+	h := sha256.New()
+	writeGroup := func(label string, items []string) {
+		sorted := make([]string, len(items))
+		copy(sorted, items)
+		sort.Strings(sorted)
+		_, _ = fmt.Fprintf(h, "%s:", label)
+		for _, item := range sorted {
+			_, _ = fmt.Fprintf(h, "%s\x00", item)
+		}
+		_, _ = fmt.Fprint(h, "\n")
+	}
+	writeGroup("tags", tags)
+	writeGroup("countries", countries)
+	writeGroup("industries", industries)
+	writeGroup("malware", malware)
+	writeGroup("attack_ids", attackIDs)
+	_, _ = fmt.Fprintf(h, "adversary:%s\n", adversary)
 	return hex.EncodeToString(h.Sum(nil))
 }
 

@@ -11,7 +11,9 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
+	"alienvault-collector/internal/models"
 	"alienvault-collector/internal/repository"
 	"alienvault-collector/internal/services"
 )
@@ -54,6 +56,7 @@ func newRouter(svc services.QueryService, uiFS fs.FS, hasUI bool) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", h.handleHealth)
 	mux.HandleFunc("GET /api/v1/pulses", h.handleListPulses)
+	mux.HandleFunc("GET /api/v1/pulses/filters", h.handleGetPulseFilters)
 	mux.HandleFunc("GET /api/v1/pulses/{id}", h.handleGetPulse)
 	mux.HandleFunc("GET /api/v1/pulses/{id}/indicators", h.handleListPulseIndicators)
 	mux.HandleFunc("GET /api/v1/indicators", h.handleLookupIndicator)
@@ -118,19 +121,51 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleListPulses(w http.ResponseWriter, r *http.Request) {
-	limit, offset, err := parsePaginationParams(r.URL.Query(), "limit", "offset")
+	q := r.URL.Query()
+	limit, offset, err := parsePaginationParams(
+		q,
+		"limit",
+		"offset",
+		"tag",
+		"country",
+		"industry",
+		"indicator_type",
+		"modified_from",
+		"modified_to",
+	)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
 
-	resp, err := h.svc.ListPulses(r.Context(), limit, offset)
+	filters, err := parsePulseFilterParams(q)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+
+	resp, err := h.svc.ListPulses(r.Context(), filters, limit, offset)
 	if err != nil {
 		h.writeServiceError(w, err)
 		return
 	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleGetPulseFilters(w http.ResponseWriter, r *http.Request) {
+	if err := rejectAllQueryParams(r.URL.Query()); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+
+	opts, err := h.svc.GetPulseFilterOptions(r.Context())
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, opts)
 }
 
 func (h *Handler) handleGetPulse(w http.ResponseWriter, r *http.Request) {
@@ -225,6 +260,75 @@ func rejectAllQueryParams(q url.Values) error {
 		return fmt.Errorf("unexpected query parameter %q", k)
 	}
 	return nil
+}
+
+func parsePulseFilterParams(q url.Values) (models.PulseFilterParams, error) {
+	var params models.PulseFilterParams
+	var err error
+
+	if params.Tag, err = singleQueryValue(q, "tag"); err != nil {
+		return params, err
+	}
+	if params.Country, err = singleQueryValue(q, "country"); err != nil {
+		return params, err
+	}
+	if params.Industry, err = singleQueryValue(q, "industry"); err != nil {
+		return params, err
+	}
+	if params.IndicatorType, err = singleQueryValue(q, "indicator_type"); err != nil {
+		return params, err
+	}
+
+	if rawFrom, err := singleQueryValue(q, "modified_from"); err != nil {
+		return params, err
+	} else if rawFrom != "" {
+		t, err := parseFilterTime(rawFrom, false)
+		if err != nil {
+			return params, fmt.Errorf("invalid 'modified_from' parameter: %w", err)
+		}
+		params.ModifiedFrom = &t
+	}
+
+	if rawTo, err := singleQueryValue(q, "modified_to"); err != nil {
+		return params, err
+	} else if rawTo != "" {
+		t, err := parseFilterTime(rawTo, true)
+		if err != nil {
+			return params, fmt.Errorf("invalid 'modified_to' parameter: %w", err)
+		}
+		params.ModifiedTo = &t
+	}
+
+	if params.ModifiedFrom != nil && params.ModifiedTo != nil && params.ModifiedFrom.After(*params.ModifiedTo) {
+		return params, errors.New("'modified_from' must be <= 'modified_to'")
+	}
+
+	return params, nil
+}
+
+func singleQueryValue(q url.Values, key string) (string, error) {
+	vals, ok := q[key]
+	if !ok {
+		return "", nil
+	}
+	if len(vals) != 1 {
+		return "", fmt.Errorf("query parameter %q must be specified at most once", key)
+	}
+	return strings.TrimSpace(vals[0]), nil
+}
+
+func parseFilterTime(raw string, endOfDay bool) (time.Time, error) {
+	if d, err := time.Parse("2006-01-02", raw); err == nil {
+		utc := d.UTC()
+		if endOfDay {
+			return utc.Add(24*time.Hour - time.Microsecond), nil
+		}
+		return utc, nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UTC(), nil
+	}
+	return time.Time{}, errors.New("expected YYYY-MM-DD or RFC3339 timestamp")
 }
 
 func parsePaginationParams(q url.Values, allowedKeys ...string) (limit int, offset int, err error) {

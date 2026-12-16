@@ -17,11 +17,13 @@ import (
 
 type fakeQueryService struct {
 	healthErr           error
-	listPulsesFn        func(ctx context.Context, limit, offset int) (models.PaginatedPulses, error)
+	listPulsesFn        func(ctx context.Context, filters models.PulseFilterParams, limit, offset int) (models.PaginatedPulses, error)
 	getPulseFn          func(ctx context.Context, id string) (models.PulseRecord, error)
+	filterOptionsFn     func(ctx context.Context) (models.PulseFilterOptions, error)
 	listIndicatorsFn    func(ctx context.Context, pulseID string, limit, offset int) (models.PaginatedIndicators, error)
 	lookupIndicatorFn   func(ctx context.Context, value string, limit, offset int) (models.IndicatorLookupResponse, error)
 	capturedLimitOffset [2]int
+	capturedFilters     models.PulseFilterParams
 	capturedLookupValue string
 }
 
@@ -29,12 +31,25 @@ func (f *fakeQueryService) HealthCheck(ctx context.Context) error {
 	return f.healthErr
 }
 
-func (f *fakeQueryService) ListPulses(ctx context.Context, limit, offset int) (models.PaginatedPulses, error) {
+func (f *fakeQueryService) ListPulses(ctx context.Context, filters models.PulseFilterParams, limit, offset int) (models.PaginatedPulses, error) {
 	f.capturedLimitOffset = [2]int{limit, offset}
+	f.capturedFilters = filters
 	if f.listPulsesFn != nil {
-		return f.listPulsesFn(ctx, limit, offset)
+		return f.listPulsesFn(ctx, filters, limit, offset)
 	}
 	return models.PaginatedPulses{Results: []models.PulseRecord{}, Total: 0, Limit: limit, Offset: offset}, nil
+}
+
+func (f *fakeQueryService) GetPulseFilterOptions(ctx context.Context) (models.PulseFilterOptions, error) {
+	if f.filterOptionsFn != nil {
+		return f.filterOptionsFn(ctx)
+	}
+	return models.PulseFilterOptions{
+		Tags:           []models.FilterOption{},
+		Countries:      []models.FilterOption{},
+		Industries:     []models.FilterOption{},
+		IndicatorTypes: []models.FilterOption{},
+	}, nil
 }
 
 func (f *fakeQueryService) GetPulse(ctx context.Context, id string) (models.PulseRecord, error) {
@@ -93,7 +108,7 @@ func TestHandler_Health(t *testing.T) {
 func TestHandler_ListPulses_PaginationAndEmptySlice(t *testing.T) {
 	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 	svc := &fakeQueryService{
-		listPulsesFn: func(ctx context.Context, limit, offset int) (models.PaginatedPulses, error) {
+		listPulsesFn: func(ctx context.Context, filters models.PulseFilterParams, limit, offset int) (models.PaginatedPulses, error) {
 			return models.PaginatedPulses{
 				Results: []models.PulseRecord{
 					{ID: "p1", Name: "Pulse 1", Modified: &now, IndicatorCount: 3},
@@ -149,6 +164,11 @@ func TestHandler_ValidationAndErrors(t *testing.T) {
 		"/api/v1/pulses?offset=-1",
 		"/api/v1/pulses?offset=xyz",
 		"/api/v1/pulses?unknown=1",
+		"/api/v1/pulses?modified_from=not-a-date",
+		"/api/v1/pulses?modified_to=2026-99-99",
+		"/api/v1/pulses?modified_from=2026-02-10&modified_to=2026-02-01",
+		"/api/v1/pulses?tag=a&tag=b",
+		"/api/v1/pulses/filters?extra=1",
 		"/api/v1/pulses/p1?foo=bar",
 		"/api/v1/pulses/p1/indicators?limit=105",
 		"/api/v1/pulses/p1/indicators?bad=1",
@@ -303,5 +323,63 @@ func TestHandler_WithUI_ServesStaticAssetsAndCSP(t *testing.T) {
 	routerNoUI.ServeHTTP(recHealth, httptest.NewRequest(http.MethodGet, "/health", nil))
 	if recHealth.Code != http.StatusOK {
 		t.Fatalf("expected /health 200 when UI not built, got %d", recHealth.Code)
+	}
+}
+
+func TestHandler_ListPulsesFiltersAndFilterOptionsEndpoint(t *testing.T) {
+	svc := &fakeQueryService{
+		filterOptionsFn: func(ctx context.Context) (models.PulseFilterOptions, error) {
+			return models.PulseFilterOptions{
+				Tags:           []models.FilterOption{{Value: "xenorat", Count: 2}},
+				Countries:      []models.FilterOption{{Value: "germany", Count: 1}},
+				Industries:     []models.FilterOption{{Value: "finance", Count: 3}},
+				IndicatorTypes: []models.FilterOption{{Value: "ipv4", Count: 5}},
+			}, nil
+		},
+	}
+	router := NewRouter(svc)
+
+	// 1. GET /api/v1/pulses/filters takes precedence over /api/v1/pulses/{id}.
+	recOpts := httptest.NewRecorder()
+	router.ServeHTTP(recOpts, httptest.NewRequest(http.MethodGet, "/api/v1/pulses/filters", nil))
+	if recOpts.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/pulses/filters: expected 200, got %d (%s)", recOpts.Code, recOpts.Body.String())
+	}
+	var decodedOpts models.PulseFilterOptions
+	if err := json.Unmarshal(recOpts.Body.Bytes(), &decodedOpts); err != nil {
+		t.Fatalf("decode filter options: %v", err)
+	}
+	if len(decodedOpts.Industries) != 1 || decodedOpts.Industries[0].Value != "finance" || decodedOpts.Industries[0].Count != 3 {
+		t.Fatalf("unexpected filter options: %+v", decodedOpts)
+	}
+
+	// 2. GET /api/v1/pulses with all filter query parameters.
+	recList := httptest.NewRecorder()
+	req := httptest.NewRequest(
+		http.MethodGet,
+		"/api/v1/pulses?tag=XenoRAT&country=Germany&industry=Finance&indicator_type=IPv4&modified_from=2026-02-01&modified_to=2026-02-15&limit=10&offset=5",
+		nil,
+	)
+	router.ServeHTTP(recList, req)
+	if recList.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/pulses with filters: expected 200, got %d (%s)", recList.Code, recList.Body.String())
+	}
+	if svc.capturedLimitOffset != [2]int{10, 5} {
+		t.Fatalf("unexpected pagination: %v", svc.capturedLimitOffset)
+	}
+	if svc.capturedFilters.Tag != "XenoRAT" ||
+		svc.capturedFilters.Country != "Germany" ||
+		svc.capturedFilters.Industry != "Finance" ||
+		svc.capturedFilters.IndicatorType != "IPv4" ||
+		svc.capturedFilters.ModifiedFrom == nil ||
+		svc.capturedFilters.ModifiedTo == nil {
+		t.Fatalf("unexpected parsed filters: %+v", svc.capturedFilters)
+	}
+	wantFrom := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	if !svc.capturedFilters.ModifiedFrom.Equal(wantFrom) {
+		t.Fatalf("expected ModifiedFrom=%v, got %v", wantFrom, svc.capturedFilters.ModifiedFrom)
+	}
+	if svc.capturedFilters.ModifiedTo.Day() != 15 || svc.capturedFilters.ModifiedTo.Hour() != 23 {
+		t.Fatalf("expected ModifiedTo end-of-day on 2026-02-15, got %v", svc.capturedFilters.ModifiedTo)
 	}
 }

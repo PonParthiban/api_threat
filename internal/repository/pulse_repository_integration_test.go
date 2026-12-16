@@ -75,6 +75,13 @@ func ensureTestSchema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 			created timestamp with time zone,
 			modified timestamp with time zone,
 			indicators_hash text,
+			tags text[] NOT NULL DEFAULT '{}',
+			targeted_countries text[] NOT NULL DEFAULT '{}',
+			industries text[] NOT NULL DEFAULT '{}',
+			malware_families text[] NOT NULL DEFAULT '{}',
+			attack_ids text[] NOT NULL DEFAULT '{}',
+			adversary text NOT NULL DEFAULT '',
+			metadata_hash text,
 			CONSTRAINT pulses_pkey PRIMARY KEY (id)
 		);
 
@@ -94,6 +101,7 @@ func ensureTestSchema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 			source text NOT NULL,
 			last_modified_since timestamp with time zone NOT NULL,
 			soft_delete_enabled boolean NOT NULL DEFAULT false,
+			metadata_backfilled boolean NOT NULL DEFAULT false,
 			updated_at timestamp with time zone NOT NULL DEFAULT NOW(),
 			CONSTRAINT collector_checkpoints_pkey PRIMARY KEY (source)
 		);
@@ -526,7 +534,7 @@ func TestIntegration_CheckpointRepository(t *testing.T) {
 	}
 
 	t2 := t1.Add(15 * time.Minute)
-	if err := cpRepo.SaveCheckpoint(ctx, Checkpoint{Source: source, LastModifiedSince: t2, SoftDeleteEnabled: true}); err != nil {
+	if err := cpRepo.SaveCheckpoint(ctx, Checkpoint{Source: source, LastModifiedSince: t2, SoftDeleteEnabled: true, MetadataBackfilled: true}); err != nil {
 		t.Fatalf("SaveCheckpoint update failed: %v", err)
 	}
 
@@ -534,7 +542,102 @@ func TestIntegration_CheckpointRepository(t *testing.T) {
 	if err != nil || got2 == nil {
 		t.Fatalf("GetCheckpoint from new repo instance failed: cp=%+v err=%v", got2, err)
 	}
-	if !got2.LastModifiedSince.Equal(t2) || !got2.SoftDeleteEnabled {
+	if !got2.LastModifiedSince.Equal(t2) || !got2.SoftDeleteEnabled || !got2.MetadataBackfilled {
 		t.Fatalf("unexpected checkpoint 2: %+v", got2)
+	}
+}
+
+func TestIntegration_MetadataBackfillInPlaceAndStatus(t *testing.T) {
+	pool := openTestPool(t)
+	repo := NewPulseRepository(pool)
+	queryRepo := NewPulseQueryRepository(pool)
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	p1ID := "backfill-p1-" + suffix
+	p2ID := "backfill-p2-" + suffix
+	cleanupTestPulse(t, pool, p1ID)
+	cleanupTestPulse(t, pool, p2ID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Seed pre-004 rows (metadata_hash IS NULL) plus existing indicator row.
+	indHash := computeIndicatorsHash([]models.Indicator{{ID: 1, Indicator: "192.0.2.5", Type: "IPv4", IsActive: 1}}, false)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.pulses (id, name, description, author_name, tlp, created, modified, indicators_hash)
+		VALUES
+			($1, 'Legacy Pulse 1', 'desc', 'alice', 'white', '2026-01-01T00:00:00Z', '2026-01-05T00:00:00Z', $3),
+			($2, 'Legacy Pulse 2', 'desc', 'bob', 'green', '2026-01-01T00:00:00Z', '2026-01-10T00:00:00Z', NULL)
+	`, p1ID, p2ID, indHash); err != nil {
+		t.Fatalf("seed legacy pulses failed: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.indicators (id, pulse_id, indicator, type, is_active, created)
+		VALUES (1, $1, '192.0.2.5', 'IPv4', true, '2026-01-01T00:00:00Z')
+	`, p1ID); err != nil {
+		t.Fatalf("seed legacy indicator failed: %v", err)
+	}
+
+	minMod, pending, err := repo.GetPendingMetadataBackfill(ctx)
+	if err != nil {
+		t.Fatalf("GetPendingMetadataBackfill failed: %v", err)
+	}
+	if pending < 2 || minMod == nil {
+		t.Fatalf("expected >= 2 pending backfill rows and non-nil minMod, got pending=%d minMod=%v", pending, minMod)
+	}
+
+	// Re-fetch Legacy Pulse 1 with IDENTICAL modified and indicators_hash -> must update in place!
+	res, err := repo.SavePulseWithResult(ctx, models.Pulse{
+		ID:                p1ID,
+		Name:              "Legacy Pulse 1",
+		Description:       "desc",
+		AuthorName:        "alice",
+		TLP:               "white",
+		Created:           "2026-01-01T00:00:00Z",
+		Modified:          "2026-01-05T00:00:00Z",
+		Tags:              []string{"phishing"},
+		TargetedCountries: []string{"France"},
+		Industries:        []string{"Finance"},
+		MalwareFamilies:   []string{"XenoRAT"},
+		AttackIDs:         []string{"T1566"},
+		Adversary:         "Kimsuky",
+		Indicators: []models.Indicator{
+			{ID: 1, Indicator: "192.0.2.5", Type: "IPv4", IsActive: 1, Created: "2026-01-01T00:00:00Z"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("backfill SavePulseWithResult failed: %v", err)
+	}
+	if res.Outcome != PulseUpdated {
+		t.Fatalf("expected PulseUpdated when metadata_hash was NULL, got %+v", res)
+	}
+
+	got, err := queryRepo.GetPulseByID(ctx, p1ID)
+	if err != nil {
+		t.Fatalf("GetPulseByID after backfill failed: %v", err)
+	}
+	if got.Adversary != "Kimsuky" || len(got.Tags) != 1 || got.Tags[0] != "phishing" || got.IndicatorCount != 1 {
+		t.Fatalf("unexpected backfilled pulse: %+v", got)
+	}
+
+	// p2 was not fetched, so ListUnbackfilledPulses must report it!
+	unbackfilledIDs, unbackfilledTotal, err := repo.ListUnbackfilledPulses(ctx, 20)
+	if err != nil {
+		t.Fatalf("ListUnbackfilledPulses failed: %v", err)
+	}
+	if unbackfilledTotal < 1 {
+		t.Fatalf("expected at least 1 unbackfilled pulse (%s), got %d", p2ID, unbackfilledTotal)
+	}
+	foundP2 := false
+	for _, id := range unbackfilledIDs {
+		if id == p2ID {
+			foundP2 = true
+		}
+		if id == p1ID {
+			t.Fatalf("p1 (%s) should already be backfilled, still in unbackfilled list: %v", p1ID, unbackfilledIDs)
+		}
+	}
+	if !foundP2 {
+		t.Fatalf("expected %s in unbackfilled list, got %v", p2ID, unbackfilledIDs)
 	}
 }

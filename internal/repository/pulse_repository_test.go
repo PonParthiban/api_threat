@@ -488,3 +488,14 @@ func TestRepository_NilGuards(t *testing.T) {
 		t.Fatal("expected error for nil DBTX in InsertIndicators")
 	}
 }
+
+func TestNormalizeStringSlice(t *testing.T) {
+	got := normalizeStringSlice([]string{" Finance ", "", "finance", "  Gov  ", "GOV"})
+	if len(got) != 2 || got[0] != "Finance" || got[1] != "Gov" {
+		t.Fatalf("unexpected normalized slice: %v", got)
+	}
+	empty := normalizeStringSlice(nil)
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("expected non-nil empty slice, got %#v", empty)
+	}
+}

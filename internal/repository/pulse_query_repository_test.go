@@ -82,7 +82,7 @@ func TestIntegration_PulseQueryRepository(t *testing.T) {
 	}
 
 	// 1. ListPulses orders newest modified first (NULLS LAST) and excludes soft-deleted indicators from count.
-	pulses, totalPulses, err := queryRepo.ListPulses(ctx, 20, 0)
+	pulses, totalPulses, err := queryRepo.ListPulses(ctx, models.PulseFilterParams{}, 20, 0)
 	if err != nil {
 		t.Fatalf("ListPulses failed: %v", err)
 	}
@@ -97,7 +97,7 @@ func TestIntegration_PulseQueryRepository(t *testing.T) {
 	}
 
 	// Empty offset returns non-nil empty slice.
-	emptyPulses, _, err := queryRepo.ListPulses(ctx, 20, 1000)
+	emptyPulses, _, err := queryRepo.ListPulses(ctx, models.PulseFilterParams{}, 20, 1000)
 	if err != nil {
 		t.Fatalf("ListPulses offset failed: %v", err)
 	}
@@ -164,5 +164,155 @@ func TestIntegration_PulseQueryRepository(t *testing.T) {
 	}
 	if subTotal != 0 || len(subMatches) != 0 {
 		t.Fatalf("expected 0 matches for substring, got total=%d", subTotal)
+	}
+}
+
+func TestIntegration_PulseQueryRepository_FiltersAndOptions(t *testing.T) {
+	pool := openTestPool(t)
+	writeRepo := NewPulseRepository(pool)
+	writeRepo.SoftDeleteRemovedIndicators = true
+	queryRepo := NewPulseQueryRepository(pool)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	p1ID := "filter-p1-" + suffix
+	p2ID := "filter-p2-" + suffix
+	p3ID := "filter-p3-" + suffix
+	cleanupTestPulse(t, pool, p1ID)
+	cleanupTestPulse(t, pool, p2ID)
+	cleanupTestPulse(t, pool, p3ID)
+
+	// p1 has "Finance" (uppercase F), country "Germany", tag "XenoRAT", active IPv4 + soft-deleted URL.
+	p1 := models.Pulse{
+		ID:                p1ID,
+		Name:              "Finance Pulse 1",
+		Created:           "2026-01-01T00:00:00Z",
+		Modified:          "2026-02-01T10:00:00Z",
+		Tags:              []string{"XenoRAT", "phishing"},
+		TargetedCountries: []string{"Germany"},
+		Industries:        []string{"Finance"},
+		MalwareFamilies:   []string{"XenoRAT"},
+		AttackIDs:         []string{"T1566"},
+		Adversary:         "TA505",
+		Indicators: []models.Indicator{
+			{ID: 1, Indicator: "192.0.2.1", Type: "IPv4", IsActive: 1, Created: "2026-02-01T00:00:00Z"},
+			{ID: 2, Indicator: "https://old.invalid", Type: "URL", IsActive: 1, Created: "2026-02-01T00:00:00Z"},
+		},
+	}
+	if err := writeRepo.SavePulseWithIndicators(ctx, p1); err != nil {
+		t.Fatalf("save p1: %v", err)
+	}
+	// Soft-delete the URL indicator on p1.
+	p1.Modified = "2026-02-01T12:00:00Z"
+	p1.Indicators = p1.Indicators[:1]
+	if err := writeRepo.SavePulseWithIndicators(ctx, p1); err != nil {
+		t.Fatalf("soft-delete URL on p1: %v", err)
+	}
+
+	// p2 has lowercase "finance" and "germany" and active Domain indicator.
+	p2 := models.Pulse{
+		ID:                p2ID,
+		Name:              "Finance Pulse 2",
+		Created:           "2026-01-01T00:00:00Z",
+		Modified:          "2026-02-10T10:00:00Z",
+		Tags:              []string{"xenorat"},
+		TargetedCountries: []string{"germany", "France"},
+		Industries:        []string{"finance"},
+		Indicators: []models.Indicator{
+			{ID: 3, Indicator: "c2.invalid", Type: "domain", IsActive: 1, Created: "2026-02-10T00:00:00Z"},
+		},
+	}
+	if err := writeRepo.SavePulseWithIndicators(ctx, p2); err != nil {
+		t.Fatalf("save p2: %v", err)
+	}
+
+	// p3 has "Government", "Austria", no XenoRAT.
+	p3 := models.Pulse{
+		ID:                p3ID,
+		Name:              "Gov Pulse 3",
+		Created:           "2026-01-01T00:00:00Z",
+		Modified:          "2026-02-20T10:00:00Z",
+		Tags:              []string{"espionage"},
+		TargetedCountries: []string{"Austria"},
+		Industries:        []string{"Government"},
+		Indicators: []models.Indicator{
+			{ID: 4, Indicator: "198.51.100.2", Type: "IPv4", IsActive: 1, Created: "2026-02-20T00:00:00Z"},
+		},
+	}
+	if err := writeRepo.SavePulseWithIndicators(ctx, p3); err != nil {
+		t.Fatalf("save p3: %v", err)
+	}
+
+	// Case-insensitive industry filter ("FINANCE" matches both "Finance" in p1 and "finance" in p2).
+	rows, total, err := queryRepo.ListPulses(ctx, models.PulseFilterParams{Industry: "FINANCE"}, 1, 0)
+	if err != nil {
+		t.Fatalf("ListPulses industry=FINANCE failed: %v", err)
+	}
+	if total != 2 || len(rows) != 1 || rows[0].ID != p2ID {
+		t.Fatalf("expected total=2 and newest p2 on page 1, got total=%d rows=%+v", total, rows)
+	}
+
+	// Combined AND filters: tag=XENORAT + country=GERMANY + indicator_type=ipv4 + modified range -> only p1.
+	from := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 2, 5, 23, 59, 59, 0, time.UTC)
+	rowsCombined, totalCombined, err := queryRepo.ListPulses(ctx, models.PulseFilterParams{
+		Tag:           "XENORAT",
+		Country:       "GERMANY",
+		IndicatorType: "ipv4",
+		ModifiedFrom:  &from,
+		ModifiedTo:    &to,
+	}, 20, 0)
+	if err != nil {
+		t.Fatalf("ListPulses combined failed: %v", err)
+	}
+	if totalCombined != 1 || len(rowsCombined) != 1 || rowsCombined[0].ID != p1ID {
+		t.Fatalf("expected only p1 on combined AND filter, got total=%d rows=%+v", totalCombined, rowsCombined)
+	}
+	if rowsCombined[0].Adversary != "TA505" || len(rowsCombined[0].Tags) != 2 || len(rowsCombined[0].AttackIDs) != 1 {
+		t.Fatalf("expected metadata fields populated on PulseRecord, got %+v", rowsCombined[0])
+	}
+
+	// Soft-deleted URL indicator must NOT match indicator_type=URL filter.
+	urlRows, urlTotal, err := queryRepo.ListPulses(ctx, models.PulseFilterParams{IndicatorType: "url"}, 20, 0)
+	if err != nil {
+		t.Fatalf("ListPulses indicator_type=url failed: %v", err)
+	}
+	if urlTotal != 0 || len(urlRows) != 0 {
+		t.Fatalf("expected 0 pulses for soft-deleted indicator type URL, got total=%d", urlTotal)
+	}
+
+	// Filter options: "Finance" and "finance" must merge into one "finance" option with count=2,
+	// and soft-deleted "URL" must not appear.
+	opts, err := queryRepo.GetPulseFilterOptions(ctx)
+	if err != nil {
+		t.Fatalf("GetPulseFilterOptions failed: %v", err)
+	}
+	findCount := func(list []models.FilterOption, val string) (int, bool) {
+		for _, opt := range list {
+			if opt.Value == val {
+				return opt.Count, true
+			}
+		}
+		return 0, false
+	}
+	if cnt, ok := findCount(opts.Industries, "finance"); !ok || cnt != 2 {
+		t.Fatalf("expected single lowercase 'finance' option with count 2, got %+v", opts.Industries)
+	}
+	if _, ok := findCount(opts.Industries, "Finance"); ok {
+		t.Fatalf("did not expect duplicate mixed-case 'Finance' option, got %+v", opts.Industries)
+	}
+	if cnt, ok := findCount(opts.Countries, "germany"); !ok || cnt != 2 {
+		t.Fatalf("expected 'germany' count=2, got %+v", opts.Countries)
+	}
+	if cnt, ok := findCount(opts.Tags, "xenorat"); !ok || cnt != 2 {
+		t.Fatalf("expected 'xenorat' count=2, got %+v", opts.Tags)
+	}
+	if _, ok := findCount(opts.IndicatorTypes, "url"); ok {
+		t.Fatalf("soft-deleted indicator type 'url' must not appear in filter options: %+v", opts.IndicatorTypes)
+	}
+	if cnt, ok := findCount(opts.IndicatorTypes, "ipv4"); !ok || cnt != 2 {
+		t.Fatalf("expected 'ipv4' count=2, got %+v", opts.IndicatorTypes)
 	}
 }

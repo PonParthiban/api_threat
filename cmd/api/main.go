@@ -140,6 +140,9 @@ func collectOnce(
 	fmt.Println("Indicators processed:", summary.IndicatorsSaved)
 	fmt.Println("Indicators soft-deleted:", summary.IndicatorsPruned)
 	fmt.Println("Checkpoint updated:", summary.CheckpointUpdated)
+	if summary.MetadataUnbackfilledCount > 0 {
+		fmt.Println("Pulses not backfilled:", summary.MetadataUnbackfilledCount)
+	}
 	fmt.Println("================================")
 
 	return collectionResultError(summary, collectErr)

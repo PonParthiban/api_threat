@@ -12,11 +12,12 @@ import (
 
 const DefaultCheckpointSource = "otx_subscribed_pulses"
 
-// Checkpoint stores the last completed incremental collection timestamp and soft-delete mode.
+// Checkpoint stores the last completed incremental collection timestamp and feature backfill state.
 type Checkpoint struct {
-	Source            string
-	LastModifiedSince time.Time
-	SoftDeleteEnabled bool
+	Source             string
+	LastModifiedSince  time.Time
+	SoftDeleteEnabled  bool
+	MetadataBackfilled bool
 }
 
 // CheckpointRepository loads and persists collection checkpoints across restarts.
@@ -52,9 +53,9 @@ func (r *PostgresCheckpointRepository) GetCheckpoint(ctx context.Context, source
 	var cp Checkpoint
 	err := r.db.QueryRow(
 		ctx,
-		`SELECT source, last_modified_since, soft_delete_enabled FROM collector_checkpoints WHERE source = $1`,
+		`SELECT source, last_modified_since, soft_delete_enabled, metadata_backfilled FROM collector_checkpoints WHERE source = $1`,
 		source,
-	).Scan(&cp.Source, &cp.LastModifiedSince, &cp.SoftDeleteEnabled)
+	).Scan(&cp.Source, &cp.LastModifiedSince, &cp.SoftDeleteEnabled, &cp.MetadataBackfilled)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
@@ -83,17 +84,19 @@ func (r *PostgresCheckpointRepository) SaveCheckpoint(ctx context.Context, cp Ch
 	_, err := r.db.Exec(
 		ctx,
 		`
-		INSERT INTO collector_checkpoints (source, last_modified_since, soft_delete_enabled, updated_at)
-		VALUES ($1, $2, $3, NOW())
+		INSERT INTO collector_checkpoints (source, last_modified_since, soft_delete_enabled, metadata_backfilled, updated_at)
+		VALUES ($1, $2, $3, $4, NOW())
 		ON CONFLICT (source)
 		DO UPDATE SET
 			last_modified_since = EXCLUDED.last_modified_since,
 			soft_delete_enabled = EXCLUDED.soft_delete_enabled,
+			metadata_backfilled = EXCLUDED.metadata_backfilled,
 			updated_at = NOW()
 		`,
 		cp.Source,
 		cp.LastModifiedSince.UTC(),
 		cp.SoftDeleteEnabled,
+		cp.MetadataBackfilled,
 	)
 	if err != nil {
 		return fmt.Errorf("save checkpoint %s: %w", cp.Source, err)

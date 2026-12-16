@@ -25,8 +25,9 @@ var ErrInvalidInput = errors.New("invalid input")
 // QueryService defines read-only operations exposed by the REST API.
 type QueryService interface {
 	HealthCheck(ctx context.Context) error
-	ListPulses(ctx context.Context, limit, offset int) (models.PaginatedPulses, error)
+	ListPulses(ctx context.Context, filters models.PulseFilterParams, limit, offset int) (models.PaginatedPulses, error)
 	GetPulse(ctx context.Context, id string) (models.PulseRecord, error)
+	GetPulseFilterOptions(ctx context.Context) (models.PulseFilterOptions, error)
 	ListPulseIndicators(ctx context.Context, pulseID string, limit, offset int) (models.PaginatedIndicators, error)
 	LookupIndicator(ctx context.Context, value string, limit, offset int) (models.IndicatorLookupResponse, error)
 }
@@ -69,19 +70,22 @@ func (s *PulseQueryService) HealthCheck(ctx context.Context) error {
 	return s.repo.Ping(pingCtx)
 }
 
-// ListPulses returns paginated pulses ordered newest modified first.
-func (s *PulseQueryService) ListPulses(ctx context.Context, limit, offset int) (models.PaginatedPulses, error) {
+// ListPulses returns filtered, paginated pulses ordered newest modified first.
+func (s *PulseQueryService) ListPulses(ctx context.Context, filters models.PulseFilterParams, limit, offset int) (models.PaginatedPulses, error) {
 	if s == nil || s.repo == nil {
 		return models.PaginatedPulses{}, errors.New("query service repository is nil")
 	}
 	if err := validatePagination(limit, offset); err != nil {
 		return models.PaginatedPulses{}, err
 	}
+	if filters.ModifiedFrom != nil && filters.ModifiedTo != nil && filters.ModifiedFrom.After(*filters.ModifiedTo) {
+		return models.PaginatedPulses{}, fmt.Errorf("%w: modified_from must be <= modified_to", ErrInvalidInput)
+	}
 
 	qCtx, cancel := s.withQueryTimeout(ctx)
 	defer cancel()
 
-	results, total, err := s.repo.ListPulses(qCtx, limit, offset)
+	results, total, err := s.repo.ListPulses(qCtx, filters, limit, offset)
 	if err != nil {
 		return models.PaginatedPulses{}, err
 	}
@@ -95,6 +99,34 @@ func (s *PulseQueryService) ListPulses(ctx context.Context, limit, offset int) (
 		Limit:   limit,
 		Offset:  offset,
 	}, nil
+}
+
+// GetPulseFilterOptions returns distinct available filter values with pulse counts.
+func (s *PulseQueryService) GetPulseFilterOptions(ctx context.Context) (models.PulseFilterOptions, error) {
+	if s == nil || s.repo == nil {
+		return models.PulseFilterOptions{}, errors.New("query service repository is nil")
+	}
+
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+
+	opts, err := s.repo.GetPulseFilterOptions(qCtx)
+	if err != nil {
+		return models.PulseFilterOptions{}, err
+	}
+	if opts.Tags == nil {
+		opts.Tags = make([]models.FilterOption, 0)
+	}
+	if opts.Countries == nil {
+		opts.Countries = make([]models.FilterOption, 0)
+	}
+	if opts.Industries == nil {
+		opts.Industries = make([]models.FilterOption, 0)
+	}
+	if opts.IndicatorTypes == nil {
+		opts.IndicatorTypes = make([]models.FilterOption, 0)
+	}
+	return opts, nil
 }
 
 // GetPulse returns a single pulse by ID or repository.ErrNotFound.

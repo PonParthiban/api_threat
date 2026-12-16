@@ -16,12 +16,14 @@ type Pulse struct {
     Modified        string      `json:"modified"`
     TLP             string      `json:"tlp"`
     Public          int         `json:"public"`
-    Indicators      []Indicator `json:"indicators"`
-    Tags            []string    `json:"tags"`
-    MalwareFamilies []string    `json:"malware_families"`
-    AttackIDs       []string    `json:"attack_ids"`
-    References      []string    `json:"references"`
-    Industries      []string    `json:"industries"`
+    Indicators        []Indicator `json:"indicators"`
+    Tags              []string    `json:"tags"`
+    TargetedCountries []string    `json:"targeted_countries"`
+    MalwareFamilies   []string    `json:"malware_families"`
+    AttackIDs         []string    `json:"attack_ids"`
+    References        []string    `json:"references"`
+    Industries        []string    `json:"industries"`
+    Adversary         string      `json:"adversary"`
 }
 
 type Indicator struct {
