@@ -46,6 +46,7 @@ export function fetchPulses({ limit = 20, offset = 0, filters = {}, signal }) {
     limit: String(limit),
     offset: String(offset),
   });
+  if (filters.q && filters.q.trim()) params.set("q", filters.q.trim());
   if (filters.tag) params.set("tag", filters.tag);
   if (filters.country) params.set("country", filters.country);
   if (filters.industry) params.set("industry", filters.industry);
@@ -81,4 +82,29 @@ export function lookupIndicator({ value, limit = 20, offset = 0, signal }) {
     offset: String(offset),
   });
   return requestJSON(`/api/v1/indicators?${params.toString()}`, signal);
+}
+
+export function fetchPulsesOverTime({ days = 30, signal }) {
+  const params = new URLSearchParams({ days: String(days) });
+  return requestJSON(`/api/v1/analytics/pulses-over-time?${params.toString()}`, signal);
+}
+
+export function fetchIndicatorTypes({ limit = 20, signal }) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  return requestJSON(`/api/v1/analytics/indicator-types?${params.toString()}`, signal);
+}
+
+export function fetchTopMalwareFamilies({ limit = 10, signal }) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  return requestJSON(`/api/v1/analytics/malware-families?${params.toString()}`, signal);
+}
+
+export function fetchTopCountries({ limit = 10, signal }) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  return requestJSON(`/api/v1/analytics/countries?${params.toString()}`, signal);
+}
+
+export function fetchTopIndustries({ limit = 10, signal }) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  return requestJSON(`/api/v1/analytics/industries?${params.toString()}`, signal);
 }

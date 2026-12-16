@@ -22,6 +22,7 @@ type PulseRecord struct {
 
 // PulseFilterParams holds validated optional filters for GET /api/v1/pulses.
 type PulseFilterParams struct {
+	Search        string
 	Tag           string
 	Country       string
 	Industry      string

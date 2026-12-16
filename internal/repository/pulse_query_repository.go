@@ -456,6 +456,15 @@ func buildPulseFilterWhere(filters models.PulseFilterParams) (string, []any) {
 	var clauses []string
 	var args []any
 
+	if search := strings.TrimSpace(filters.Search); search != "" {
+		args = append(args, "%"+escapeLikePattern(search)+"%")
+		pNum := len(args)
+		clauses = append(clauses, fmt.Sprintf(
+			`(COALESCE(p.name, '') ILIKE $%d ESCAPE '\' OR COALESCE(p.description, '') ILIKE $%d ESCAPE '\')`,
+			pNum,
+			pNum,
+		))
+	}
 	if tag := strings.TrimSpace(filters.Tag); tag != "" {
 		args = append(args, tag)
 		clauses = append(clauses, fmt.Sprintf(
@@ -497,6 +506,15 @@ func buildPulseFilterWhere(filters models.PulseFilterParams) (string, []any) {
 		return "", nil
 	}
 	return " WHERE " + strings.Join(clauses, " AND "), args
+}
+
+func escapeLikePattern(raw string) string {
+	replacer := strings.NewReplacer(
+		`\`, `\\`,
+		`%`, `\%`,
+		`_`, `\_`,
+	)
+	return replacer.Replace(raw)
 }
 
 func ensurePulseRecordSlices(rec *models.PulseRecord) {

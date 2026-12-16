@@ -159,11 +159,17 @@ func TestSavePulseWithIndicators_Success(t *testing.T) {
 	if len(tx.queryRowCalls) != 1 || !strings.Contains(tx.queryRowCalls[0].sql, "INSERT INTO pulses") {
 		t.Fatalf("expected 1 pulse upsert QueryRow call, got %+v", tx.queryRowCalls)
 	}
-	if len(tx.execCalls) != 2 {
-		t.Fatalf("expected 2 indicator Exec calls, got %d", len(tx.execCalls))
+	if len(tx.execCalls) != 3 {
+		t.Fatalf("expected 2 indicator Exec calls + 1 outbox Exec call, got %d", len(tx.execCalls))
 	}
 	if !strings.Contains(tx.execCalls[0].sql, "INSERT INTO indicators") {
 		t.Fatalf("expected indicator upsert SQL, got %s", tx.execCalls[0].sql)
+	}
+	if !strings.Contains(tx.execCalls[2].sql, "INSERT INTO public.outbox_events") {
+		t.Fatalf("expected outbox insert SQL, got %s", tx.execCalls[2].sql)
+	}
+	if tx.execCalls[2].args[2] != models.PulseEventCreated {
+		t.Fatalf("expected event type %s, got %v", models.PulseEventCreated, tx.execCalls[2].args[2])
 	}
 	if isActive, ok := tx.execCalls[0].args[4].(bool); !ok || !isActive {
 		t.Fatalf("expected first indicator is_active=true, got %v", tx.execCalls[0].args[4])
@@ -187,8 +193,8 @@ func TestSavePulseWithIndicators_NoIndicators(t *testing.T) {
 	if len(tx.queryRowCalls) != 1 {
 		t.Fatalf("expected 1 pulse QueryRow call, got %d", len(tx.queryRowCalls))
 	}
-	if len(tx.execCalls) != 0 {
-		t.Fatalf("expected 0 indicator Exec calls, got %d", len(tx.execCalls))
+	if len(tx.execCalls) != 1 || !strings.Contains(tx.execCalls[0].sql, "INSERT INTO public.outbox_events") {
+		t.Fatalf("expected 1 outbox Exec call without indicators, got %+v", tx.execCalls)
 	}
 	if tx.commitCalls != 1 {
 		t.Fatalf("expected 1 Commit call, got %d", tx.commitCalls)
@@ -242,8 +248,11 @@ func TestSavePulseWithResult_UpdatedSoftDeleteOptIn(t *testing.T) {
 	if resDefault.Outcome != PulseUpdated || resDefault.IndicatorsProcessed != 2 || resDefault.IndicatorsPruned != 0 {
 		t.Fatalf("unexpected default result: %+v", resDefault)
 	}
-	if len(tx.execCalls) != 2 {
-		t.Fatalf("expected only 2 indicator upserts when soft delete is disabled, got %d", len(tx.execCalls))
+	if len(tx.execCalls) != 3 {
+		t.Fatalf("expected 2 indicator upserts + 1 outbox insert when soft delete is disabled, got %d", len(tx.execCalls))
+	}
+	if !strings.Contains(tx.execCalls[2].sql, "INSERT INTO public.outbox_events") || tx.execCalls[2].args[2] != models.PulseEventUpdated {
+		t.Fatalf("expected pulse.updated outbox insert, got %+v", tx.execCalls[2])
 	}
 
 	// Enabling SoftDeleteRemovedIndicators soft-deletes missing indicators instead of hard-deleting.
@@ -256,25 +265,30 @@ func TestSavePulseWithResult_UpdatedSoftDeleteOptIn(t *testing.T) {
 	if res.Outcome != PulseUpdated || res.IndicatorsProcessed != 2 || res.IndicatorsPruned != 3 {
 		t.Fatalf("unexpected result: %+v", res)
 	}
-	if len(tx.execCalls) != 3 {
-		t.Fatalf("expected 2 indicator upserts + 1 soft-delete update, got %d", len(tx.execCalls))
+	if len(tx.execCalls) != 4 {
+		t.Fatalf("expected 2 indicator upserts + 1 soft-delete update + 1 outbox insert, got %d", len(tx.execCalls))
 	}
 	if !strings.Contains(tx.execCalls[2].sql, "UPDATE indicators SET removed_at = NOW()") {
-		t.Fatalf("expected final Exec to soft-delete removed indicators, got %s", tx.execCalls[2].sql)
+		t.Fatalf("expected 3rd Exec to soft-delete removed indicators, got %s", tx.execCalls[2].sql)
+	}
+	if !strings.Contains(tx.execCalls[3].sql, "INSERT INTO public.outbox_events") {
+		t.Fatalf("expected final Exec to insert outbox event, got %s", tx.execCalls[3].sql)
 	}
 	if strings.Contains(tx.execCalls[2].sql, "DELETE") {
 		t.Fatalf("must not hard-delete indicators, got %s", tx.execCalls[2].sql)
 	}
 
-	// Updating to zero indicators soft-deletes all active indicators for the pulse.
+	// Updating to zero indicators soft-deletes all active indicators for the pulse and emits one outbox event.
 	tx.execCalls = nil
 	emptyPulse := samplePulse()
 	emptyPulse.Indicators = nil
 	if _, err := repo.SavePulseWithResult(context.Background(), emptyPulse); err != nil {
 		t.Fatalf("expected nil error on empty updated indicators, got %v", err)
 	}
-	if len(tx.execCalls) != 1 || !strings.Contains(tx.execCalls[0].sql, "UPDATE indicators SET removed_at = NOW(), is_active = false WHERE pulse_id = $1 AND removed_at IS NULL") {
-		t.Fatalf("expected soft-delete update for empty updated indicators, got %+v", tx.execCalls)
+	if len(tx.execCalls) != 2 ||
+		!strings.Contains(tx.execCalls[0].sql, "UPDATE indicators SET removed_at = NOW(), is_active = false WHERE pulse_id = $1 AND removed_at IS NULL") ||
+		!strings.Contains(tx.execCalls[1].sql, "INSERT INTO public.outbox_events") {
+		t.Fatalf("expected soft-delete update + outbox insert for empty updated indicators, got %+v", tx.execCalls)
 	}
 }
 
@@ -313,8 +327,8 @@ func TestDeduplicateIndicators(t *testing.T) {
 	if res.IndicatorsProcessed != 2 {
 		t.Fatalf("expected 2 deduplicated indicators, got %d", res.IndicatorsProcessed)
 	}
-	if len(tx.execCalls) != 2 {
-		t.Fatalf("expected 2 Exec calls after deduplication, got %d", len(tx.execCalls))
+	if len(tx.execCalls) != 3 {
+		t.Fatalf("expected 2 indicator Exec calls + 1 outbox Exec call after deduplication, got %d", len(tx.execCalls))
 	}
 	if got := tx.execCalls[0].args[2]; got != "192.0.2.99" {
 		t.Fatalf("expected latest duplicate entry to win, got %v", got)
@@ -497,5 +511,26 @@ func TestNormalizeStringSlice(t *testing.T) {
 	empty := normalizeStringSlice(nil)
 	if empty == nil || len(empty) != 0 {
 		t.Fatalf("expected non-nil empty slice, got %#v", empty)
+	}
+}
+
+func TestSavePulseWithResult_OutboxInsertError_RollsBack(t *testing.T) {
+	outboxErr := errors.New("outbox table unavailable")
+	tx := &fakeTx{
+		execFn: func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+			if strings.Contains(sql, "INSERT INTO public.outbox_events") {
+				return pgconn.CommandTag{}, outboxErr
+			}
+			return pgconn.CommandTag{}, nil
+		},
+	}
+	pool := &fakeTxBeginner{tx: tx}
+	repo := NewPulseRepository(pool)
+
+	if _, err := repo.SavePulseWithResult(context.Background(), samplePulse()); !errors.Is(err, outboxErr) {
+		t.Fatalf("expected outbox error, got %v", err)
+	}
+	if tx.commitCalls != 0 || tx.rollbackCalls != 1 {
+		t.Fatalf("expected rollback without commit on outbox error (commits=%d rollbacks=%d)", tx.commitCalls, tx.rollbackCalls)
 	}
 }

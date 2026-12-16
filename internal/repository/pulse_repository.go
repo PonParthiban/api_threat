@@ -141,6 +141,10 @@ func (r *PostgresPulseRepository) SavePulseWithResult(ctx context.Context, pulse
 			}
 			result.IndicatorsPruned = pruned
 		}
+
+		if err := insertPulseOutboxEvent(ctx, tx, pulse, result); err != nil {
+			return result, err
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {

@@ -1,21 +1,28 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   fetchHealth,
+  fetchIndicatorTypes,
   fetchPulse,
   fetchPulseFilters,
   fetchPulseIndicators,
   fetchPulses,
+  fetchPulsesOverTime,
+  fetchTopCountries,
+  fetchTopIndustries,
+  fetchTopMalwareFamilies,
   lookupIndicator,
 } from "./api.js";
-
-const EMPTY_FILTERS = {
-  tag: "",
-  country: "",
-  industry: "",
-  indicatorType: "",
-  modifiedFrom: "",
-  modifiedTo: "",
-};
+import {
+  buildActiveFilterChips,
+  computeQuickDateRange,
+  EMPTY_PULSE_FILTERS,
+  filterOptionsByQuery,
+  formatResultCountLabel,
+  hasActivePulseFilters,
+  matchingQuickRangeDays,
+  QUICK_DAY_OPTIONS,
+  summarizeBadges,
+} from "./pulseFilters.js";
 
 function formatTimestamp(ts) {
   if (!ts) return "—";
@@ -58,6 +65,171 @@ function PaginationBar({ total, limit, offset, onPageChange }) {
   );
 }
 
+function SearchableFilterSelect({
+  id,
+  label,
+  allLabel,
+  value,
+  options,
+  onChange,
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const containerRef = useRef(null);
+
+  useEffect(() => {
+    function handleOutsideClick(e) {
+      if (containerRef.current && !containerRef.current.contains(e.target)) {
+        setOpen(false);
+        setQuery("");
+      }
+    }
+    document.addEventListener("mousedown", handleOutsideClick);
+    return () => document.removeEventListener("mousedown", handleOutsideClick);
+  }, []);
+
+  const filtered = filterOptionsByQuery(options, query);
+  const displayValue = open ? query : value;
+
+  function selectValue(nextVal) {
+    onChange(nextVal);
+    setQuery("");
+    setOpen(false);
+  }
+
+  return (
+    <div className="filter-field searchable-select" ref={containerRef}>
+      <label htmlFor={id}>{label}</label>
+      <div className="searchable-input-box">
+        <input
+          id={id}
+          type="text"
+          className="input searchable-input"
+          placeholder={allLabel}
+          value={displayValue}
+          role="combobox"
+          aria-expanded={open}
+          aria-autocomplete="list"
+          onFocus={() => {
+            setQuery("");
+            setOpen(true);
+          }}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            if (!open) setOpen(true);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              setOpen(false);
+              setQuery("");
+            } else if (e.key === "Enter" && open) {
+              e.preventDefault();
+              if (filtered.length > 0) {
+                selectValue(filtered[0].value);
+              }
+            }
+          }}
+        />
+        {value && !open && (
+          <button
+            type="button"
+            className="clear-inline-btn"
+            aria-label={`Clear ${label}`}
+            onClick={() => selectValue("")}
+          >
+            &times;
+          </button>
+        )}
+      </div>
+
+      {open && (
+        <ul className="searchable-menu" role="listbox" aria-label={`${label} options`}>
+          <li>
+            <button
+              type="button"
+              className={!value ? "searchable-option searchable-option-active" : "searchable-option"}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                selectValue("");
+              }}
+            >
+              <span>{allLabel}</span>
+            </button>
+          </li>
+          {filtered.length === 0 ? (
+            <li className="searchable-empty">No matching options</li>
+          ) : (
+            filtered.map((opt) => (
+              <li key={opt.value}>
+                <button
+                  type="button"
+                  className={
+                    value.toLowerCase() === opt.value.toLowerCase()
+                      ? "searchable-option searchable-option-active"
+                      : "searchable-option"
+                  }
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    selectValue(opt.value);
+                  }}
+                >
+                  <span>{opt.value}</span>
+                  <span className="searchable-option-count">{opt.count}</span>
+                </button>
+              </li>
+            ))
+          )}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function RowMetadataBadges({ countries, industries, malware }) {
+  const countrySummary = summarizeBadges(countries, 3);
+  const industrySummary = summarizeBadges(industries, 3);
+  const malwareSummary = summarizeBadges(malware, 3);
+
+  if (
+    countrySummary.visible.length === 0 &&
+    industrySummary.visible.length === 0 &&
+    malwareSummary.visible.length === 0
+  ) {
+    return null;
+  }
+
+  return (
+    <div className="row-badges">
+      {countrySummary.visible.map((item) => (
+        <span key={`country:${item}`} className="row-badge row-badge-country">
+          Country: {item}
+        </span>
+      ))}
+      {countrySummary.extraCount > 0 && (
+        <span className="row-badge row-badge-more">+{countrySummary.extraCount} countries</span>
+      )}
+
+      {industrySummary.visible.map((item) => (
+        <span key={`industry:${item}`} className="row-badge row-badge-industry">
+          Industry: {item}
+        </span>
+      ))}
+      {industrySummary.extraCount > 0 && (
+        <span className="row-badge row-badge-more">+{industrySummary.extraCount} industries</span>
+      )}
+
+      {malwareSummary.visible.map((item) => (
+        <span key={`malware:${item}`} className="row-badge row-badge-malware">
+          Malware: {item}
+        </span>
+      ))}
+      {malwareSummary.extraCount > 0 && (
+        <span className="row-badge row-badge-more">+{malwareSummary.extraCount} malware</span>
+      )}
+    </div>
+  );
+}
+
 function PulseListView({
   limit,
   offset,
@@ -65,9 +237,11 @@ function PulseListView({
   onLimitChange,
   onOffsetChange,
   onFilterChange,
+  onPatchFilters,
   onClearFilters,
   onSelectPulse,
 }) {
+  const [searchDraft, setSearchDraft] = useState(filters.q || "");
   const [state, setState] = useState({
     loading: true,
     error: "",
@@ -78,6 +252,20 @@ function PulseListView({
     error: "",
     data: { tags: [], countries: [], industries: [], indicator_types: [] },
   });
+
+  useEffect(() => {
+    setSearchDraft(filters.q || "");
+  }, [filters.q]);
+
+  useEffect(() => {
+    if (searchDraft === (filters.q || "")) {
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      onFilterChange("q", searchDraft);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchDraft, filters.q, onFilterChange]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -119,14 +307,25 @@ function PulseListView({
     return () => controller.abort();
   }, [limit, offset, filters]);
 
-  const hasActiveFilters = Boolean(
-    filters.tag ||
-      filters.country ||
-      filters.industry ||
-      filters.indicatorType ||
-      filters.modifiedFrom ||
-      filters.modifiedTo,
-  );
+  const activeFilters = hasActivePulseFilters(filters);
+  const activeChips = buildActiveFilterChips(filters);
+  const activeQuickDays = matchingQuickRangeDays(filters);
+
+  function handleQuickRangeClick(days) {
+    if (activeQuickDays === days) {
+      onPatchFilters({ modifiedFrom: "", modifiedTo: "" });
+      return;
+    }
+    const range = computeQuickDateRange(days);
+    onPatchFilters(range);
+  }
+
+  function handleSearchSubmit(e) {
+    e.preventDefault();
+    if (searchDraft !== (filters.q || "")) {
+      onFilterChange("q", searchDraft);
+    }
+  }
 
   return (
     <section className="panel">
@@ -147,100 +346,131 @@ function PulseListView({
         </div>
       </div>
 
-      <div className="filter-grid">
-        <label className="filter-field">
-          <span>Tag</span>
-          <select
-            className="select"
-            value={filters.tag}
-            onChange={(e) => onFilterChange("tag", e.target.value)}
-          >
-            <option value="">All tags</option>
-            {filterOpts.data.tags.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.value} ({opt.count})
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label className="filter-field">
-          <span>Country</span>
-          <select
-            className="select"
-            value={filters.country}
-            onChange={(e) => onFilterChange("country", e.target.value)}
-          >
-            <option value="">All countries</option>
-            {filterOpts.data.countries.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.value} ({opt.count})
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label className="filter-field">
-          <span>Industry</span>
-          <select
-            className="select"
-            value={filters.industry}
-            onChange={(e) => onFilterChange("industry", e.target.value)}
-          >
-            <option value="">All industries</option>
-            {filterOpts.data.industries.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.value} ({opt.count})
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label className="filter-field">
-          <span>Indicator Type</span>
-          <select
-            className="select"
-            value={filters.indicatorType}
-            onChange={(e) => onFilterChange("indicatorType", e.target.value)}
-          >
-            <option value="">All types</option>
-            {filterOpts.data.indicator_types.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.value} ({opt.count})
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label className="filter-field">
-          <span>Modified From</span>
-          <input
-            type="date"
-            className="input"
-            value={filters.modifiedFrom}
-            onChange={(e) => onFilterChange("modifiedFrom", e.target.value)}
-          />
-        </label>
-
-        <label className="filter-field">
-          <span>Modified To</span>
-          <input
-            type="date"
-            className="input"
-            value={filters.modifiedTo}
-            onChange={(e) => onFilterChange("modifiedTo", e.target.value)}
-          />
-        </label>
-
-        <div className="filter-actions">
-          <button
-            type="button"
-            className="btn"
-            disabled={!hasActiveFilters}
-            onClick={onClearFilters}
-          >
-            Clear Filters
+      <div className="pulse-controls-bar">
+        <form className="pulse-search-row" onSubmit={handleSearchSubmit}>
+          <div className="pulse-search-input-wrap">
+            <input
+              type="text"
+              className="input pulse-search-input"
+              aria-label="Search pulse name or description"
+              placeholder="Search pulse name or description..."
+              value={searchDraft}
+              onChange={(e) => setSearchDraft(e.target.value)}
+            />
+            {searchDraft && (
+              <button
+                type="button"
+                className="clear-inline-btn"
+                aria-label="Clear keyword search"
+                onClick={() => {
+                  setSearchDraft("");
+                  if (filters.q) onFilterChange("q", "");
+                }}
+              >
+                &times;
+              </button>
+            )}
+          </div>
+          <button type="submit" className="btn btn-primary btn-compact">
+            Search
           </button>
+
+          <div className="quick-range-group" role="group" aria-label="Quick modified date range">
+            <span className="quick-range-label">Range:</span>
+            {QUICK_DAY_OPTIONS.map((days) => (
+              <button
+                key={days}
+                type="button"
+                className={
+                  activeQuickDays === days
+                    ? "btn btn-primary btn-compact"
+                    : "btn btn-compact"
+                }
+                onClick={() => handleQuickRangeClick(days)}
+              >
+                {days}d
+              </button>
+            ))}
+          </div>
+        </form>
+
+        <div className="filter-grid filter-grid-compact">
+          <SearchableFilterSelect
+            id="filter-tag"
+            label="Tag"
+            allLabel="All tags"
+            value={filters.tag}
+            options={filterOpts.data.tags}
+            onChange={(val) => onFilterChange("tag", val)}
+          />
+
+          <SearchableFilterSelect
+            id="filter-country"
+            label="Country"
+            allLabel="All countries"
+            value={filters.country}
+            options={filterOpts.data.countries}
+            onChange={(val) => onFilterChange("country", val)}
+          />
+
+          <SearchableFilterSelect
+            id="filter-industry"
+            label="Industry"
+            allLabel="All industries"
+            value={filters.industry}
+            options={filterOpts.data.industries}
+            onChange={(val) => onFilterChange("industry", val)}
+          />
+
+          <label className="filter-field">
+            <span>Indicator Type</span>
+            <select
+              className="select"
+              value={filters.indicatorType}
+              onChange={(e) => onFilterChange("indicatorType", e.target.value)}
+            >
+              <option value="">All types</option>
+              {filterOpts.data.indicator_types.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.value} ({opt.count})
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="filter-field">
+            <span>Modified From</span>
+            <input
+              type="date"
+              className="input"
+              value={filters.modifiedFrom}
+              onChange={(e) => onFilterChange("modifiedFrom", e.target.value)}
+            />
+          </label>
+
+          <label className="filter-field">
+            <span>Modified To</span>
+            <input
+              type="date"
+              className="input"
+              value={filters.modifiedTo}
+              onChange={(e) => onFilterChange("modifiedTo", e.target.value)}
+            />
+          </label>
+
+          <div className="filter-actions">
+            <button
+              type="button"
+              className="btn"
+              disabled={!activeFilters}
+              onClick={() => {
+                setSearchDraft("");
+                onClearFilters();
+              }}
+            >
+              Clear Filters
+            </button>
+          </div>
         </div>
       </div>
 
@@ -250,13 +480,50 @@ function PulseListView({
         </p>
       )}
 
+      {!state.loading && !state.error && (
+        <div className="results-summary-bar">
+          <span className="results-count">
+            {formatResultCountLabel({
+              total: state.data.total,
+              limit: state.data.limit,
+              offset: state.data.offset,
+              visibleCount: state.data.results.length,
+              hasActiveFilters: activeFilters,
+            })}
+          </span>
+
+          {activeChips.length > 0 && (
+            <div className="active-chips" aria-label="Active filters">
+              {activeChips.map((chip) => (
+                <span className="filter-chip" key={chip.key}>
+                  <span>
+                    {chip.label}: {chip.value}
+                  </span>
+                  <button
+                    type="button"
+                    className="chip-remove-btn"
+                    aria-label={`Remove ${chip.label} filter`}
+                    onClick={() => {
+                      if (chip.key === "q") setSearchDraft("");
+                      onFilterChange(chip.key, "");
+                    }}
+                  >
+                    &times;
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {state.loading && <div className="status-box">Loading pulses...</div>}
       {!state.loading && state.error && (
         <div className="status-box status-error">{state.error}</div>
       )}
       {!state.loading && !state.error && state.data.results.length === 0 && (
         <div className="status-box">
-          {hasActiveFilters
+          {activeFilters
             ? "No pulses matched the active filters."
             : "No pulses stored yet."}
         </div>
@@ -267,7 +534,7 @@ function PulseListView({
             <table>
               <thead>
                 <tr>
-                  <th>Name</th>
+                  <th>Pulse &amp; Attribution</th>
                   <th>Author</th>
                   <th>TLP</th>
                   <th>Active Indicators</th>
@@ -285,6 +552,11 @@ function PulseListView({
                       >
                         {pulse.name || pulse.id}
                       </button>
+                      <RowMetadataBadges
+                        countries={pulse.targeted_countries}
+                        industries={pulse.industries}
+                        malware={pulse.malware_families}
+                      />
                     </td>
                     <td>{pulse.author_name || "—"}</td>
                     <td>
@@ -692,7 +964,7 @@ export default function App() {
   // Preserved Pulse List pagination and filter state.
   const [pulseLimit, setPulseLimit] = useState(20);
   const [pulseOffset, setPulseOffset] = useState(0);
-  const [pulseFilters, setPulseFilters] = useState(EMPTY_FILTERS);
+  const [pulseFilters, setPulseFilters] = useState(EMPTY_PULSE_FILTERS);
 
   // Preserved Indicator Search query and pagination state.
   const [searchInput, setSearchInput] = useState("");
@@ -725,15 +997,20 @@ export default function App() {
     setScreen("pulse-detail");
   }
 
-  function handleFilterChange(field, value) {
+  const handleFilterChange = useCallback((field, value) => {
     setPulseFilters((prev) => ({ ...prev, [field]: value }));
     setPulseOffset(0);
-  }
+  }, []);
 
-  function handleClearFilters() {
-    setPulseFilters(EMPTY_FILTERS);
+  const handlePatchFilters = useCallback((patch) => {
+    setPulseFilters((prev) => ({ ...prev, ...patch }));
     setPulseOffset(0);
-  }
+  }, []);
+
+  const handleClearFilters = useCallback(() => {
+    setPulseFilters(EMPTY_PULSE_FILTERS);
+    setPulseOffset(0);
+  }, []);
 
   const healthClass =
     health.status === "ok"
@@ -769,6 +1046,13 @@ export default function App() {
           >
             Indicator Search
           </button>
+          <button
+            type="button"
+            className={screen === "analytics" ? "btn btn-primary" : "btn"}
+            onClick={() => setScreen("analytics")}
+          >
+            Analytics
+          </button>
         </nav>
       </header>
 
@@ -784,6 +1068,7 @@ export default function App() {
             }}
             onOffsetChange={setPulseOffset}
             onFilterChange={handleFilterChange}
+            onPatchFilters={handlePatchFilters}
             onClearFilters={handleClearFilters}
             onSelectPulse={(id) => openPulseDetail(id, "pulses")}
           />
@@ -816,7 +1101,195 @@ export default function App() {
             onSelectPulse={(id) => openPulseDetail(id, "indicator-search")}
           />
         )}
+
+        {screen === "analytics" && <AnalyticsView />}
       </main>
     </div>
+  );
+}
+
+function AnalyticsBreakdownCard({ title, rows, emptyLabel }) {
+  const maxCount = rows.reduce((max, item) => Math.max(max, item.count), 0);
+
+  return (
+    <div className="analytics-card">
+      <h3>{title}</h3>
+      {rows.length === 0 ? (
+        <div className="status-box">{emptyLabel}</div>
+      ) : (
+        <div className="bar-list">
+          {rows.map((item) => {
+            const pct = maxCount > 0 ? Math.max(4, Math.round((item.count / maxCount) * 100)) : 0;
+            return (
+              <div className="bar-row" key={item.name}>
+                <div className="bar-row-head">
+                  <span className="bar-label">{item.name}</span>
+                  <span className="bar-count">{item.count}</span>
+                </div>
+                <div className="bar-track" aria-hidden="true">
+                  <div className="bar-fill" style={{ width: `${pct}%` }} />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AnalyticsTimelineCard({ days, points }) {
+  const maxCount = points.reduce((max, item) => Math.max(max, item.count), 0);
+
+  return (
+    <div className="analytics-card analytics-card-wide">
+      <h3>Pulses Over Time (Last {days} Days)</h3>
+      {points.length === 0 ? (
+        <div className="status-box">No pulse activity recorded in this time window.</div>
+      ) : (
+        <div className="timeline-scroll">
+          <div className="timeline-bars">
+            {points.map((point) => {
+              const pct = maxCount > 0 ? Math.max(5, Math.round((point.count / maxCount) * 100)) : 0;
+              return (
+                <div className="timeline-col" key={point.date} title={`${point.date}: ${point.count}`}>
+                  <span className="timeline-count">{point.count}</span>
+                  <div className="timeline-bar-wrap" aria-hidden="true">
+                    <div className="timeline-bar" style={{ height: `${pct}%` }} />
+                  </div>
+                  <span className="timeline-date">{point.date.slice(5)}</span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AnalyticsView() {
+  const [days, setDays] = useState(30);
+  const [limit, setLimit] = useState(10);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [state, setState] = useState({
+    loading: true,
+    error: "",
+    timeline: [],
+    indicatorTypes: [],
+    malwareFamilies: [],
+    countries: [],
+    industries: [],
+  });
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setState((prev) => ({ ...prev, loading: true, error: "" }));
+
+    Promise.all([
+      fetchPulsesOverTime({ days, signal: controller.signal }),
+      fetchIndicatorTypes({ limit: 20, signal: controller.signal }),
+      fetchTopMalwareFamilies({ limit, signal: controller.signal }),
+      fetchTopCountries({ limit, signal: controller.signal }),
+      fetchTopIndustries({ limit, signal: controller.signal }),
+    ])
+      .then(([timelineRes, typesRes, malwareRes, countriesRes, industriesRes]) => {
+        setState({
+          loading: false,
+          error: "",
+          timeline: timelineRes.results || [],
+          indicatorTypes: typesRes.results || [],
+          malwareFamilies: malwareRes.results || [],
+          countries: countriesRes.results || [],
+          industries: industriesRes.results || [],
+        });
+      })
+      .catch((err) => {
+        if (err.name === "AbortError") return;
+        setState((prev) => ({
+          ...prev,
+          loading: false,
+          error:
+            err.status === 503
+              ? "ClickHouse analytics service is currently unavailable. Existing Pulses and Indicator Search views remain operational."
+              : err.message || "Failed to load threat analytics.",
+        }));
+      });
+
+    return () => controller.abort();
+  }, [days, limit, reloadNonce]);
+
+  return (
+    <section className="panel" aria-labelledby="analytics-heading">
+      <div className="panel-header">
+        <h2 id="analytics-heading">Threat Analytics</h2>
+        <div className="toolbar">
+          <label htmlFor="analytics-days">Window</label>
+          <select
+            id="analytics-days"
+            className="select"
+            value={days}
+            onChange={(e) => setDays(Number(e.target.value))}
+          >
+            <option value={7}>Last 7 days</option>
+            <option value={30}>Last 30 days</option>
+            <option value={90}>Last 90 days</option>
+          </select>
+          <label htmlFor="analytics-limit">Top N</label>
+          <select
+            id="analytics-limit"
+            className="select"
+            value={limit}
+            onChange={(e) => setLimit(Number(e.target.value))}
+          >
+            <option value={10}>Top 10</option>
+            <option value={20}>Top 20</option>
+            <option value={50}>Top 50</option>
+          </select>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setReloadNonce((n) => n + 1)}
+          >
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      <p className="analytics-notice">
+        Analytics cover only collected pulses currently stored in PostgreSQL and synced to ClickHouse
+        (excluding soft-deleted indicators).
+      </p>
+
+      {state.loading && <div className="status-box">Loading ClickHouse analytics...</div>}
+      {!state.loading && state.error && (
+        <div className="status-box status-error">{state.error}</div>
+      )}
+      {!state.loading && !state.error && (
+        <div className="analytics-grid">
+          <AnalyticsTimelineCard days={days} points={state.timeline} />
+          <AnalyticsBreakdownCard
+            title="Indicator Types"
+            rows={state.indicatorTypes}
+            emptyLabel="No active indicators available."
+          />
+          <AnalyticsBreakdownCard
+            title="Top Malware Families"
+            rows={state.malwareFamilies}
+            emptyLabel="No malware family metadata recorded."
+          />
+          <AnalyticsBreakdownCard
+            title="Top Targeted Countries"
+            rows={state.countries}
+            emptyLabel="No targeted country metadata recorded."
+          />
+          <AnalyticsBreakdownCard
+            title="Top Targeted Industries"
+            rows={state.industries}
+            emptyLabel="No targeted industry metadata recorded."
+          />
+        </div>
+      )}
+    </section>
   );
 }

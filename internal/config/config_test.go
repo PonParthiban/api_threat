@@ -209,3 +209,127 @@ func TestLoadServerConfig_ValidationErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadPublisherConfig_DefaultsAndOverrides(t *testing.T) {
+	t.Setenv("KAFKA_BROKERS", "")
+	t.Setenv("KAFKA_TOPIC", "")
+	t.Setenv("OUTBOX_POLL_INTERVAL", "")
+	t.Setenv("OUTBOX_BATCH_SIZE", "")
+	t.Setenv("OUTBOX_SEND_TIMEOUT", "")
+	t.Setenv("OUTBOX_RETRY_BASE_BACKOFF", "")
+	t.Setenv("OUTBOX_RETRY_MAX_BACKOFF", "")
+	t.Setenv("OUTBOX_ONE_SHOT", "")
+
+	cfg, err := LoadPublisherConfig()
+	if err != nil {
+		t.Fatalf("expected nil error on defaults, got %v", err)
+	}
+	if len(cfg.Brokers) != 1 || cfg.Brokers[0] != DefaultKafkaBrokers {
+		t.Fatalf("unexpected default brokers: %v", cfg.Brokers)
+	}
+	if cfg.Topic != DefaultKafkaTopic || cfg.PollInterval != DefaultOutboxPollInterval || cfg.BatchSize != DefaultOutboxBatchSize || cfg.OneShot {
+		t.Fatalf("unexpected publisher defaults: %+v", cfg)
+	}
+
+	t.Setenv("KAFKA_BROKERS", "127.0.0.1:9092, 127.0.0.1:9093")
+	t.Setenv("KAFKA_TOPIC", "otx.pulses.custom")
+	t.Setenv("OUTBOX_POLL_INTERVAL", "5s")
+	t.Setenv("OUTBOX_BATCH_SIZE", "100")
+	t.Setenv("OUTBOX_SEND_TIMEOUT", "15s")
+	t.Setenv("OUTBOX_RETRY_BASE_BACKOFF", "3s")
+	t.Setenv("OUTBOX_RETRY_MAX_BACKOFF", "45s")
+	t.Setenv("OUTBOX_ONE_SHOT", "true")
+
+	cfg2, err := LoadPublisherConfig()
+	if err != nil {
+		t.Fatalf("expected nil error on valid overrides, got %v", err)
+	}
+	if len(cfg2.Brokers) != 2 || cfg2.Brokers[1] != "127.0.0.1:9093" || cfg2.Topic != "otx.pulses.custom" || !cfg2.OneShot || cfg2.BatchSize != 100 {
+		t.Fatalf("unexpected publisher overrides: %+v", cfg2)
+	}
+}
+
+func TestLoadPublisherConfig_ValidationErrors(t *testing.T) {
+	tests := []struct {
+		name        string
+		brokers     string
+		poll        string
+		batch       string
+		sendTimeout string
+		baseBackoff string
+		maxBackoff  string
+		oneShot     string
+	}{
+		{name: "invalid broker address", brokers: "not-host-port"},
+		{name: "empty broker list", brokers: " , "},
+		{name: "zero poll interval", poll: "0s"},
+		{name: "zero batch size", batch: "0"},
+		{name: "excessive batch size", batch: "501"},
+		{name: "invalid send timeout", sendTimeout: "bad"},
+		{name: "max backoff less than base backoff", baseBackoff: "10s", maxBackoff: "5s"},
+		{name: "invalid one shot bool", oneShot: "maybe"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("KAFKA_BROKERS", tc.brokers)
+			t.Setenv("KAFKA_TOPIC", "")
+			t.Setenv("OUTBOX_POLL_INTERVAL", tc.poll)
+			t.Setenv("OUTBOX_BATCH_SIZE", tc.batch)
+			t.Setenv("OUTBOX_SEND_TIMEOUT", tc.sendTimeout)
+			t.Setenv("OUTBOX_RETRY_BASE_BACKOFF", tc.baseBackoff)
+			t.Setenv("OUTBOX_RETRY_MAX_BACKOFF", tc.maxBackoff)
+			t.Setenv("OUTBOX_ONE_SHOT", tc.oneShot)
+
+			if _, err := LoadPublisherConfig(); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestLoadAnalyticsConfigs(t *testing.T) {
+	t.Setenv("CLICKHOUSE_URL", "")
+	t.Setenv("ANALYTICS_QUERY_TIMEOUT", "")
+	cfg, err := LoadAnalyticsConfig(15 * time.Second)
+	if err != nil {
+		t.Fatalf("expected optional CLICKHOUSE_URL to succeed, got %v", err)
+	}
+	if cfg.ClickHouseURL != "" || cfg.QueryTimeout != DefaultAnalyticsQueryTimeout {
+		t.Fatalf("unexpected optional analytics config: %+v", cfg)
+	}
+
+	t.Setenv("ANALYTICS_QUERY_TIMEOUT", "15s")
+	if _, err := LoadAnalyticsConfig(15 * time.Second); err == nil {
+		t.Fatal("expected error when ANALYTICS_QUERY_TIMEOUT >= SERVER_WRITE_TIMEOUT")
+	}
+
+	t.Setenv("CLICKHOUSE_URL", "")
+	if _, err := LoadAnalyticsWorkerConfig(); err == nil {
+		t.Fatal("expected error when CLICKHOUSE_URL is missing for analytics worker")
+	}
+
+	t.Setenv("CLICKHOUSE_URL", "clickhouse://127.0.0.1:9000/alienvault_analytics_test")
+	t.Setenv("KAFKA_BROKERS", "127.0.0.1:9092")
+	t.Setenv("KAFKA_TOPIC", "otx.pulses.events")
+	t.Setenv("ANALYTICS_KAFKA_GROUP", "analytics-test")
+	t.Setenv("ANALYTICS_BATCH_SIZE", "25")
+	t.Setenv("ANALYTICS_FLUSH_INTERVAL", "3s")
+	t.Setenv("ANALYTICS_RETRY_BACKOFF", "4s")
+	t.Setenv("ANALYTICS_WRITE_TIMEOUT", "12s")
+	t.Setenv("ANALYTICS_RUN_BACKFILL", "false")
+	t.Setenv("ANALYTICS_BACKFILL_ONLY", "true")
+
+	wcfg, err := LoadAnalyticsWorkerConfig()
+	if err != nil {
+		t.Fatalf("expected valid analytics worker config, got %v", err)
+	}
+	if wcfg.BatchSize != 25 || wcfg.ConsumerGroup != "analytics-test" || wcfg.RunBackfill || !wcfg.BackfillOnly {
+		t.Fatalf("unexpected analytics worker config: %+v", wcfg)
+	}
+
+	t.Setenv("ANALYTICS_BATCH_SIZE", "501")
+	if _, err := LoadAnalyticsWorkerConfig(); err == nil {
+		t.Fatal("expected error when ANALYTICS_BATCH_SIZE exceeds maximum")
+	}
+}

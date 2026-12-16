@@ -13,6 +13,7 @@ import (
 
 	"alienvault-collector/internal/models"
 	"alienvault-collector/internal/repository"
+	"alienvault-collector/internal/services"
 )
 
 type fakeQueryService struct {
@@ -353,11 +354,11 @@ func TestHandler_ListPulsesFiltersAndFilterOptionsEndpoint(t *testing.T) {
 		t.Fatalf("unexpected filter options: %+v", decodedOpts)
 	}
 
-	// 2. GET /api/v1/pulses with all filter query parameters.
+	// 2. GET /api/v1/pulses with all filter query parameters including keyword q.
 	recList := httptest.NewRecorder()
 	req := httptest.NewRequest(
 		http.MethodGet,
-		"/api/v1/pulses?tag=XenoRAT&country=Germany&industry=Finance&indicator_type=IPv4&modified_from=2026-02-01&modified_to=2026-02-15&limit=10&offset=5",
+		"/api/v1/pulses?q=ransomware&tag=XenoRAT&country=Germany&industry=Finance&indicator_type=IPv4&modified_from=2026-02-01&modified_to=2026-02-15&limit=10&offset=5",
 		nil,
 	)
 	router.ServeHTTP(recList, req)
@@ -367,7 +368,8 @@ func TestHandler_ListPulsesFiltersAndFilterOptionsEndpoint(t *testing.T) {
 	if svc.capturedLimitOffset != [2]int{10, 5} {
 		t.Fatalf("unexpected pagination: %v", svc.capturedLimitOffset)
 	}
-	if svc.capturedFilters.Tag != "XenoRAT" ||
+	if svc.capturedFilters.Search != "ransomware" ||
+		svc.capturedFilters.Tag != "XenoRAT" ||
 		svc.capturedFilters.Country != "Germany" ||
 		svc.capturedFilters.Industry != "Finance" ||
 		svc.capturedFilters.IndicatorType != "IPv4" ||
@@ -375,11 +377,129 @@ func TestHandler_ListPulsesFiltersAndFilterOptionsEndpoint(t *testing.T) {
 		svc.capturedFilters.ModifiedTo == nil {
 		t.Fatalf("unexpected parsed filters: %+v", svc.capturedFilters)
 	}
+
+	// Duplicate q query parameter returns 400.
+	recDupQ := httptest.NewRecorder()
+	router.ServeHTTP(recDupQ, httptest.NewRequest(http.MethodGet, "/api/v1/pulses?q=one&q=two", nil))
+	if recDupQ.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on duplicate q param, got %d", recDupQ.Code)
+	}
 	wantFrom := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
 	if !svc.capturedFilters.ModifiedFrom.Equal(wantFrom) {
 		t.Fatalf("expected ModifiedFrom=%v, got %v", wantFrom, svc.capturedFilters.ModifiedFrom)
 	}
 	if svc.capturedFilters.ModifiedTo.Day() != 15 || svc.capturedFilters.ModifiedTo.Hour() != 23 {
 		t.Fatalf("expected ModifiedTo end-of-day on 2026-02-15, got %v", svc.capturedFilters.ModifiedTo)
+	}
+}
+
+type fakeAnalyticsService struct {
+	timelineFn  func(ctx context.Context, days int) ([]models.TimelinePoint, error)
+	typesFn     func(ctx context.Context, limit int) ([]models.CategoryCount, error)
+	malwareFn   func(ctx context.Context, limit int) ([]models.CategoryCount, error)
+	countriesFn func(ctx context.Context, limit int) ([]models.CategoryCount, error)
+	industryFn  func(ctx context.Context, limit int) ([]models.CategoryCount, error)
+}
+
+func (f *fakeAnalyticsService) PulsesOverTime(ctx context.Context, days int) ([]models.TimelinePoint, error) {
+	if f.timelineFn != nil {
+		return f.timelineFn(ctx, days)
+	}
+	return []models.TimelinePoint{}, nil
+}
+
+func (f *fakeAnalyticsService) IndicatorTypes(ctx context.Context, limit int) ([]models.CategoryCount, error) {
+	if f.typesFn != nil {
+		return f.typesFn(ctx, limit)
+	}
+	return []models.CategoryCount{}, nil
+}
+
+func (f *fakeAnalyticsService) TopMalwareFamilies(ctx context.Context, limit int) ([]models.CategoryCount, error) {
+	if f.malwareFn != nil {
+		return f.malwareFn(ctx, limit)
+	}
+	return []models.CategoryCount{}, nil
+}
+
+func (f *fakeAnalyticsService) TopCountries(ctx context.Context, limit int) ([]models.CategoryCount, error) {
+	if f.countriesFn != nil {
+		return f.countriesFn(ctx, limit)
+	}
+	return []models.CategoryCount{}, nil
+}
+
+func (f *fakeAnalyticsService) TopIndustries(ctx context.Context, limit int) ([]models.CategoryCount, error) {
+	if f.industryFn != nil {
+		return f.industryFn(ctx, limit)
+	}
+	return []models.CategoryCount{}, nil
+}
+
+func TestHandler_AnalyticsEndpointsAndClickHouseDownResilience(t *testing.T) {
+	pgSvc := &fakeQueryService{}
+	analyticsSvc := &fakeAnalyticsService{
+		timelineFn: func(ctx context.Context, days int) ([]models.TimelinePoint, error) {
+			return []models.TimelinePoint{{Date: "2026-12-16", Count: 4}}, nil
+		},
+		typesFn: func(ctx context.Context, limit int) ([]models.CategoryCount, error) {
+			return []models.CategoryCount{{Name: "IPv4", Count: 12}}, nil
+		},
+		malwareFn: func(ctx context.Context, limit int) ([]models.CategoryCount, error) {
+			return []models.CategoryCount{{Name: "XenoRAT", Count: 2}}, nil
+		},
+		countriesFn: func(ctx context.Context, limit int) ([]models.CategoryCount, error) {
+			return []models.CategoryCount{{Name: "Germany", Count: 3}}, nil
+		},
+		industryFn: func(ctx context.Context, limit int) ([]models.CategoryCount, error) {
+			return []models.CategoryCount{{Name: "Finance", Count: 5}}, nil
+		},
+	}
+
+	router := NewRouterWithAnalytics(pgSvc, analyticsSvc, nil, false)
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"/api/v1/analytics/pulses-over-time?days=7", `"date":"2026-12-16","count":4`},
+		{"/api/v1/analytics/indicator-types?limit=5", `"name":"IPv4","count":12`},
+		{"/api/v1/analytics/malware-families?limit=5", `"name":"XenoRAT","count":2`},
+		{"/api/v1/analytics/countries?limit=5", `"name":"Germany","count":3`},
+		{"/api/v1/analytics/industries?limit=5", `"name":"Finance","count":5`},
+	} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), tc.want) {
+			t.Fatalf("GET %s = %d %s (want %s)", tc.path, rec.Code, rec.Body.String(), tc.want)
+		}
+	}
+
+	// Bad parameters return 400.
+	recBad := httptest.NewRecorder()
+	router.ServeHTTP(recBad, httptest.NewRequest(http.MethodGet, "/api/v1/analytics/pulses-over-time?days=999", nil))
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for days=999, got %d", recBad.Code)
+	}
+
+	// When ClickHouse is down/unavailable, analytics returns 503 while /health and /api/v1/pulses stay 200!
+	downSvc := services.NewClickHouseQueryService(nil, time.Second)
+	downRouter := NewRouterWithAnalytics(pgSvc, downSvc, nil, false)
+
+	recAnalyticsDown := httptest.NewRecorder()
+	downRouter.ServeHTTP(recAnalyticsDown, httptest.NewRequest(http.MethodGet, "/api/v1/analytics/pulses-over-time", nil))
+	if recAnalyticsDown.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when ClickHouse unavailable, got %d (%s)", recAnalyticsDown.Code, recAnalyticsDown.Body.String())
+	}
+
+	recHealth := httptest.NewRecorder()
+	downRouter.ServeHTTP(recHealth, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if recHealth.Code != http.StatusOK {
+		t.Fatalf("expected /health 200 when ClickHouse is down, got %d", recHealth.Code)
+	}
+
+	recPulses := httptest.NewRecorder()
+	downRouter.ServeHTTP(recPulses, httptest.NewRequest(http.MethodGet, "/api/v1/pulses", nil))
+	if recPulses.Code != http.StatusOK {
+		t.Fatalf("expected /api/v1/pulses 200 when ClickHouse is down, got %d", recPulses.Code)
 	}
 }

@@ -32,6 +32,26 @@ const (
 	DefaultServerIdleTimeout     = 60 * time.Second
 	DefaultServerShutdownTimeout = 10 * time.Second
 	DefaultServerQueryTimeout    = 5 * time.Second
+
+	DefaultKafkaBrokers           = "127.0.0.1:9092"
+	DefaultKafkaTopic             = "otx.pulses.events"
+	DefaultOutboxPollInterval     = 2 * time.Second
+	DefaultOutboxBatchSize        = 50
+	MaxOutboxBatchSize            = 500
+	DefaultOutboxSendTimeout      = 10 * time.Second
+	DefaultOutboxRetryBaseBackoff = 2 * time.Second
+	DefaultOutboxRetryMaxBackoff  = 1 * time.Minute
+	DefaultOutboxOneShot          = false
+
+	DefaultAnalyticsQueryTimeout    = 5 * time.Second
+	DefaultAnalyticsConsumerGroup   = "alienvault-analytics"
+	DefaultAnalyticsBatchSize       = 50
+	MaxAnalyticsBatchSize           = 500
+	DefaultAnalyticsFlushInterval   = 2 * time.Second
+	DefaultAnalyticsRetryBackoff    = 5 * time.Second
+	DefaultAnalyticsWriteTimeout    = 15 * time.Second
+	DefaultAnalyticsBackfillEnabled = true
+	DefaultAnalyticsBackfillOnly    = false
 )
 
 // ServerConfig holds validated HTTP server configuration for cmd/server.
@@ -109,6 +129,233 @@ func parsePositiveDuration(envKey string, fallback time.Duration) (time.Duration
 		return 0, fmt.Errorf("%s must be > 0, got %s", envKey, d)
 	}
 	return d, nil
+}
+
+// PublisherConfig holds validated outbox publisher configuration for cmd/publisher.
+type PublisherConfig struct {
+	Brokers          []string
+	Topic            string
+	PollInterval     time.Duration
+	BatchSize        int
+	SendTimeout      time.Duration
+	RetryBaseBackoff time.Duration
+	RetryMaxBackoff  time.Duration
+	OneShot          bool
+}
+
+// LoadPublisherConfig reads and validates outbox publisher configuration from .env and environment variables.
+func LoadPublisherConfig() (PublisherConfig, error) {
+	if err := godotenv.Load(); err != nil {
+		log.Println(".env file not found, checking system environment")
+	}
+
+	cfg := PublisherConfig{
+		Brokers:          []string{DefaultKafkaBrokers},
+		Topic:            DefaultKafkaTopic,
+		PollInterval:     DefaultOutboxPollInterval,
+		BatchSize:        DefaultOutboxBatchSize,
+		SendTimeout:      DefaultOutboxSendTimeout,
+		RetryBaseBackoff: DefaultOutboxRetryBaseBackoff,
+		RetryMaxBackoff:  DefaultOutboxRetryMaxBackoff,
+		OneShot:          DefaultOutboxOneShot,
+	}
+
+	if rawBrokers := strings.TrimSpace(os.Getenv("KAFKA_BROKERS")); rawBrokers != "" {
+		brokers, err := parseKafkaBrokers(rawBrokers)
+		if err != nil {
+			return PublisherConfig{}, err
+		}
+		cfg.Brokers = brokers
+	}
+
+	if rawTopic := strings.TrimSpace(os.Getenv("KAFKA_TOPIC")); rawTopic != "" {
+		cfg.Topic = rawTopic
+	}
+
+	var err error
+	if cfg.PollInterval, err = parsePositiveDuration("OUTBOX_POLL_INTERVAL", cfg.PollInterval); err != nil {
+		return PublisherConfig{}, err
+	}
+
+	if cfg.BatchSize, err = parseIntRangeEnv("OUTBOX_BATCH_SIZE", cfg.BatchSize, 1, MaxOutboxBatchSize); err != nil {
+		return PublisherConfig{}, err
+	}
+
+	if cfg.SendTimeout, err = parsePositiveDuration("OUTBOX_SEND_TIMEOUT", cfg.SendTimeout); err != nil {
+		return PublisherConfig{}, err
+	}
+	if cfg.RetryBaseBackoff, err = parsePositiveDuration("OUTBOX_RETRY_BASE_BACKOFF", cfg.RetryBaseBackoff); err != nil {
+		return PublisherConfig{}, err
+	}
+	if cfg.RetryMaxBackoff, err = parsePositiveDuration("OUTBOX_RETRY_MAX_BACKOFF", cfg.RetryMaxBackoff); err != nil {
+		return PublisherConfig{}, err
+	}
+	if cfg.RetryMaxBackoff < cfg.RetryBaseBackoff {
+		return PublisherConfig{}, fmt.Errorf(
+			"OUTBOX_RETRY_MAX_BACKOFF (%s) must be >= OUTBOX_RETRY_BASE_BACKOFF (%s)",
+			cfg.RetryMaxBackoff,
+			cfg.RetryBaseBackoff,
+		)
+	}
+
+	if cfg.OneShot, err = parseBoolEnv("OUTBOX_ONE_SHOT", cfg.OneShot); err != nil {
+		return PublisherConfig{}, err
+	}
+
+	return cfg, nil
+}
+
+// AnalyticsConfig holds optional ClickHouse query configuration for cmd/server.
+type AnalyticsConfig struct {
+	ClickHouseURL string
+	QueryTimeout  time.Duration
+}
+
+// LoadAnalyticsConfig reads optional ClickHouse settings for the REST server.
+func LoadAnalyticsConfig(serverWriteTimeout time.Duration) (AnalyticsConfig, error) {
+	if err := godotenv.Load(); err != nil {
+		log.Println(".env file not found, checking system environment")
+	}
+
+	cfg := AnalyticsConfig{
+		ClickHouseURL: strings.TrimSpace(os.Getenv("CLICKHOUSE_URL")),
+		QueryTimeout:  DefaultAnalyticsQueryTimeout,
+	}
+
+	var err error
+	if cfg.QueryTimeout, err = parsePositiveDuration("ANALYTICS_QUERY_TIMEOUT", cfg.QueryTimeout); err != nil {
+		return AnalyticsConfig{}, err
+	}
+	if serverWriteTimeout > 0 && cfg.QueryTimeout >= serverWriteTimeout {
+		return AnalyticsConfig{}, fmt.Errorf(
+			"ANALYTICS_QUERY_TIMEOUT (%s) must be strictly less than SERVER_WRITE_TIMEOUT (%s)",
+			cfg.QueryTimeout,
+			serverWriteTimeout,
+		)
+	}
+
+	return cfg, nil
+}
+
+// AnalyticsWorkerConfig holds validated configuration for cmd/analytics.
+type AnalyticsWorkerConfig struct {
+	ClickHouseURL string
+	Brokers       []string
+	Topic         string
+	ConsumerGroup string
+	BatchSize     int
+	FlushInterval time.Duration
+	RetryBackoff  time.Duration
+	WriteTimeout  time.Duration
+	RunBackfill   bool
+	BackfillOnly  bool
+}
+
+// LoadAnalyticsWorkerConfig reads and validates configuration for the ClickHouse ingestion worker.
+func LoadAnalyticsWorkerConfig() (AnalyticsWorkerConfig, error) {
+	if err := godotenv.Load(); err != nil {
+		log.Println(".env file not found, checking system environment")
+	}
+
+	cfg := AnalyticsWorkerConfig{
+		ClickHouseURL: strings.TrimSpace(os.Getenv("CLICKHOUSE_URL")),
+		Brokers:       []string{DefaultKafkaBrokers},
+		Topic:         DefaultKafkaTopic,
+		ConsumerGroup: DefaultAnalyticsConsumerGroup,
+		BatchSize:     DefaultAnalyticsBatchSize,
+		FlushInterval: DefaultAnalyticsFlushInterval,
+		RetryBackoff:  DefaultAnalyticsRetryBackoff,
+		WriteTimeout:  DefaultAnalyticsWriteTimeout,
+		RunBackfill:   DefaultAnalyticsBackfillEnabled,
+		BackfillOnly:  DefaultAnalyticsBackfillOnly,
+	}
+
+	if cfg.ClickHouseURL == "" {
+		return AnalyticsWorkerConfig{}, errors.New("CLICKHOUSE_URL is missing")
+	}
+
+	if rawBrokers := strings.TrimSpace(os.Getenv("KAFKA_BROKERS")); rawBrokers != "" {
+		brokers, err := parseKafkaBrokers(rawBrokers)
+		if err != nil {
+			return AnalyticsWorkerConfig{}, err
+		}
+		cfg.Brokers = brokers
+	}
+	if rawTopic := strings.TrimSpace(os.Getenv("KAFKA_TOPIC")); rawTopic != "" {
+		cfg.Topic = rawTopic
+	}
+	if rawGroup := strings.TrimSpace(os.Getenv("ANALYTICS_KAFKA_GROUP")); rawGroup != "" {
+		cfg.ConsumerGroup = rawGroup
+	}
+
+	var err error
+	if cfg.BatchSize, err = parseIntRangeEnv("ANALYTICS_BATCH_SIZE", cfg.BatchSize, 1, MaxAnalyticsBatchSize); err != nil {
+		return AnalyticsWorkerConfig{}, err
+	}
+	if cfg.FlushInterval, err = parsePositiveDuration("ANALYTICS_FLUSH_INTERVAL", cfg.FlushInterval); err != nil {
+		return AnalyticsWorkerConfig{}, err
+	}
+	if cfg.RetryBackoff, err = parsePositiveDuration("ANALYTICS_RETRY_BACKOFF", cfg.RetryBackoff); err != nil {
+		return AnalyticsWorkerConfig{}, err
+	}
+	if cfg.WriteTimeout, err = parsePositiveDuration("ANALYTICS_WRITE_TIMEOUT", cfg.WriteTimeout); err != nil {
+		return AnalyticsWorkerConfig{}, err
+	}
+	if cfg.RunBackfill, err = parseBoolEnv("ANALYTICS_RUN_BACKFILL", cfg.RunBackfill); err != nil {
+		return AnalyticsWorkerConfig{}, err
+	}
+	if cfg.BackfillOnly, err = parseBoolEnv("ANALYTICS_BACKFILL_ONLY", cfg.BackfillOnly); err != nil {
+		return AnalyticsWorkerConfig{}, err
+	}
+
+	return cfg, nil
+}
+
+func parseKafkaBrokers(rawBrokers string) ([]string, error) {
+	parts := strings.Split(rawBrokers, ",")
+	brokers := make([]string, 0, len(parts))
+	for _, part := range parts {
+		addr := strings.TrimSpace(part)
+		if addr == "" {
+			continue
+		}
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil || host == "" || port == "" {
+			return nil, fmt.Errorf("invalid KAFKA_BROKERS entry %q: expected host:port", addr)
+		}
+		brokers = append(brokers, addr)
+	}
+	if len(brokers) == 0 {
+		return nil, errors.New("KAFKA_BROKERS must contain at least one broker address")
+	}
+	return brokers, nil
+}
+
+func parseIntRangeEnv(envKey string, fallback, minVal, maxVal int) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(envKey))
+	if raw == "" {
+		return fallback, nil
+	}
+	val, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: %w", envKey, raw, err)
+	}
+	if val < minVal || val > maxVal {
+		return 0, fmt.Errorf("%s must be between %d and %d, got %d", envKey, minVal, maxVal, val)
+	}
+	return val, nil
+}
+
+func parseBoolEnv(envKey string, fallback bool) (bool, error) {
+	raw := strings.TrimSpace(os.Getenv(envKey))
+	if raw == "" {
+		return fallback, nil
+	}
+	val, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("invalid %s %q: %w", envKey, raw, err)
+	}
+	return val, nil
 }
 
 // Config holds validated collector configuration loaded from environment variables.

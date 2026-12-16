@@ -316,3 +316,75 @@ func TestIntegration_PulseQueryRepository_FiltersAndOptions(t *testing.T) {
 		t.Fatalf("expected 'ipv4' count=2, got %+v", opts.IndicatorTypes)
 	}
 }
+
+func TestIntegration_PulseQueryRepository_KeywordSearch(t *testing.T) {
+	pool := openTestPool(t)
+	writeRepo := NewPulseRepository(pool)
+	queryRepo := NewPulseQueryRepository(pool)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	pNameID := "search-name-" + suffix
+	pDescID := "search-desc-" + suffix
+	pOtherID := "search-other-" + suffix
+	cleanupTestPulse(t, pool, pNameID)
+	cleanupTestPulse(t, pool, pDescID)
+	cleanupTestPulse(t, pool, pOtherID)
+
+	for _, pulse := range []models.Pulse{
+		{
+			ID:          pNameID,
+			Name:        "CobaltStrike Campaign 100% Confirmed",
+			Description: "Targeted spear-phishing activity.",
+			Modified:    "2026-03-01T10:00:00Z",
+			Tags:        []string{"redteam"},
+		},
+		{
+			ID:          pDescID,
+			Name:        "Monthly Threat Report",
+			Description: "Observed cObAlTsTrIkE beacon C2 infrastructure.",
+			Modified:    "2026-03-02T10:00:00Z",
+			Tags:        []string{"apt"},
+		},
+		{
+			ID:          pOtherID,
+			Name:        "Unrelated Telemetry 100",
+			Description: "Benign scanner noise only.",
+			Modified:    "2026-03-03T10:00:00Z",
+			Tags:        []string{"apt"},
+		},
+	} {
+		if err := writeRepo.SavePulseWithIndicators(ctx, pulse); err != nil {
+			t.Fatalf("seed pulse %s failed: %v", pulse.ID, err)
+		}
+	}
+
+	// Matches both Name (pNameID) and Description (pDescID) case-insensitively.
+	rows, total, err := queryRepo.ListPulses(ctx, models.PulseFilterParams{Search: "cobaltstrike"}, 20, 0)
+	if err != nil {
+		t.Fatalf("ListPulses keyword search failed: %v", err)
+	}
+	if total != 2 || len(rows) != 2 || rows[0].ID != pDescID || rows[1].ID != pNameID {
+		t.Fatalf("expected newest pDescID then pNameID (total=2), got total=%d rows=%+v", total, rows)
+	}
+
+	// Literal % character in search query must not act as wildcard matching "100".
+	pctRows, pctTotal, err := queryRepo.ListPulses(ctx, models.PulseFilterParams{Search: "100%"}, 20, 0)
+	if err != nil {
+		t.Fatalf("ListPulses escaped %% search failed: %v", err)
+	}
+	if pctTotal != 1 || len(pctRows) != 1 || pctRows[0].ID != pNameID {
+		t.Fatalf("expected only pNameID for literal '100%%', got total=%d rows=%+v", pctTotal, pctRows)
+	}
+
+	// Combine Search + Tag with AND.
+	combRows, combTotal, err := queryRepo.ListPulses(ctx, models.PulseFilterParams{Search: "cobaltstrike", Tag: "APT"}, 20, 0)
+	if err != nil {
+		t.Fatalf("ListPulses keyword + tag failed: %v", err)
+	}
+	if combTotal != 1 || len(combRows) != 1 || combRows[0].ID != pDescID {
+		t.Fatalf("expected only pDescID for Search+Tag, got total=%d rows=%+v", combTotal, combRows)
+	}
+}

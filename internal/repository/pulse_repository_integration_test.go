@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -53,15 +54,15 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 func ensureTestSchema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 	t.Helper()
 
-	var pulsesReg, indicatorsReg, cpReg *string
+	var pulsesReg, indicatorsReg, cpReg, outboxReg *string
 	err := pool.QueryRow(
 		ctx,
-		`SELECT to_regclass('public.pulses')::text, to_regclass('public.indicators')::text, to_regclass('public.collector_checkpoints')::text`,
-	).Scan(&pulsesReg, &indicatorsReg, &cpReg)
+		`SELECT to_regclass('public.pulses')::text, to_regclass('public.indicators')::text, to_regclass('public.collector_checkpoints')::text, to_regclass('public.outbox_events')::text`,
+	).Scan(&pulsesReg, &indicatorsReg, &cpReg, &outboxReg)
 	if err != nil {
 		t.Fatalf("failed to inspect test schema: %v", err)
 	}
-	if pulsesReg != nil && indicatorsReg != nil && cpReg != nil {
+	if pulsesReg != nil && indicatorsReg != nil && cpReg != nil && outboxReg != nil {
 		return
 	}
 
@@ -104,6 +105,19 @@ func ensureTestSchema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 			metadata_backfilled boolean NOT NULL DEFAULT false,
 			updated_at timestamp with time zone NOT NULL DEFAULT NOW(),
 			CONSTRAINT collector_checkpoints_pkey PRIMARY KEY (source)
+		);
+
+		CREATE TABLE IF NOT EXISTS public.outbox_events (
+			id bigserial PRIMARY KEY,
+			event_id text NOT NULL UNIQUE,
+			pulse_id text NOT NULL REFERENCES public.pulses(id) ON DELETE CASCADE,
+			event_type text NOT NULL,
+			payload jsonb NOT NULL,
+			created_at timestamp with time zone NOT NULL DEFAULT NOW(),
+			sent_at timestamp with time zone,
+			attempts integer NOT NULL DEFAULT 0,
+			last_error text,
+			next_attempt_at timestamp with time zone NOT NULL DEFAULT NOW()
 		);
 	`
 
@@ -252,6 +266,14 @@ func TestIntegration_SavePulseWithIndicators_RollsBackOnIndicatorFailure(t *test
 	}
 	if indicatorCount != 0 {
 		t.Fatalf("expected 0 indicator rows after rollback, got %d", indicatorCount)
+	}
+
+	var outboxCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.outbox_events WHERE pulse_id = $1`, pulse.ID).Scan(&outboxCount); err != nil {
+		t.Fatalf("failed to count outbox events after rollback: %v", err)
+	}
+	if outboxCount != 0 {
+		t.Fatalf("expected 0 outbox_events rows after rollback, got %d", outboxCount)
 	}
 }
 
@@ -639,5 +661,170 @@ func TestIntegration_MetadataBackfillInPlaceAndStatus(t *testing.T) {
 	}
 	if !foundP2 {
 		t.Fatalf("expected %s in unbackfilled list, got %v", p2ID, unbackfilledIDs)
+	}
+}
+
+func TestIntegration_OutboxTransactionalWriteOrderingAndRetry(t *testing.T) {
+	pool := openTestPool(t)
+	pulseRepo := NewPulseRepository(pool)
+	outboxRepo := NewOutboxRepository(pool)
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	pulseA := models.Pulse{
+		ID:          "outbox-a-" + suffix,
+		Name:        "Outbox Pulse A",
+		Description: "First version",
+		AuthorName:  "alice",
+		TLP:         "white",
+		Created:     "2026-01-01T00:00:00Z",
+		Modified:    "2026-01-02T00:00:00Z",
+		Indicators: []models.Indicator{
+			{ID: 1, Indicator: "192.0.2.10", Type: "IPv4", IsActive: 1, Created: "2026-01-01T00:00:00Z"},
+		},
+	}
+	pulseB := models.Pulse{
+		ID:          "outbox-b-" + suffix,
+		Name:        "Outbox Pulse B",
+		Description: "Independent pulse",
+		AuthorName:  "bob",
+		TLP:         "green",
+		Created:     "2026-01-01T00:00:00Z",
+		Modified:    "2026-01-02T00:00:00Z",
+	}
+	cleanupTestPulse(t, pool, pulseA.ID)
+	cleanupTestPulse(t, pool, pulseB.ID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Insert pulseA -> emits 1 pulse.created outbox row.
+	if res, err := pulseRepo.SavePulseWithResult(ctx, pulseA); err != nil || res.Outcome != PulseInserted {
+		t.Fatalf("insert pulseA failed: res=%+v err=%v", res, err)
+	}
+
+	// Identical re-save (PulseUnchanged) -> must NOT emit another outbox row.
+	if res, err := pulseRepo.SavePulseWithResult(ctx, pulseA); err != nil || res.Outcome != PulseUnchanged {
+		t.Fatalf("unchanged save pulseA unexpected: res=%+v err=%v", res, err)
+	}
+
+	// Update pulseA -> emits pulse.updated outbox row.
+	pulseA.Modified = "2026-01-03T00:00:00Z"
+	pulseA.Description = "Updated version"
+	if res, err := pulseRepo.SavePulseWithResult(ctx, pulseA); err != nil || res.Outcome != PulseUpdated {
+		t.Fatalf("update pulseA failed: res=%+v err=%v", res, err)
+	}
+
+	// Insert unrelated pulseB -> emits pulse.created outbox row.
+	if res, err := pulseRepo.SavePulseWithResult(ctx, pulseB); err != nil || res.Outcome != PulseInserted {
+		t.Fatalf("insert pulseB failed: res=%+v err=%v", res, err)
+	}
+
+	// Verify 2 rows for pulseA with unique event_ids and compact payload (no indicators list).
+	rows, err := pool.Query(ctx, `SELECT id, event_id, event_type, payload FROM public.outbox_events WHERE pulse_id = $1 ORDER BY id ASC`, pulseA.ID)
+	if err != nil {
+		t.Fatalf("query pulseA outbox failed: %v", err)
+	}
+	type rowData struct {
+		id        int64
+		eventID   string
+		eventType string
+		payload   []byte
+	}
+	var aRows []rowData
+	for rows.Next() {
+		var r rowData
+		if err := rows.Scan(&r.id, &r.eventID, &r.eventType, &r.payload); err != nil {
+			rows.Close()
+			t.Fatalf("scan pulseA outbox failed: %v", err)
+		}
+		aRows = append(aRows, r)
+	}
+	rows.Close()
+	if len(aRows) != 2 {
+		t.Fatalf("expected 2 outbox rows for pulseA (no row on unchanged), got %d", len(aRows))
+	}
+	if aRows[0].eventType != models.PulseEventCreated || aRows[1].eventType != models.PulseEventUpdated {
+		t.Fatalf("unexpected event types: %s, %s", aRows[0].eventType, aRows[1].eventType)
+	}
+	if aRows[0].eventID == "" || aRows[0].eventID == aRows[1].eventID {
+		t.Fatalf("expected unique non-empty event_ids, got %q and %q", aRows[0].eventID, aRows[1].eventID)
+	}
+	var envelope map[string]any
+	if err := json.Unmarshal(aRows[0].payload, &envelope); err != nil {
+		t.Fatalf("unmarshal payload failed: %v", err)
+	}
+	if _, hasInds := envelope["indicators"]; hasInds {
+		t.Fatalf("outbox payload must not embed full indicator array: %s", string(aRows[0].payload))
+	}
+
+	// Head-of-line fetch returns pulseA's first event and pulseB's event, holding pulseA's second event.
+	due, err := outboxRepo.FetchDueOutboxEvents(ctx, 20)
+	if err != nil {
+		t.Fatalf("FetchDueOutboxEvents failed: %v", err)
+	}
+	dueByPulse := make(map[string]models.OutboxEvent)
+	for _, ev := range due {
+		if ev.PulseID == pulseA.ID || ev.PulseID == pulseB.ID {
+			if _, dup := dueByPulse[ev.PulseID]; dup {
+				t.Fatalf("expected at most 1 head-of-line event per pulse, got duplicate for %s", ev.PulseID)
+			}
+			dueByPulse[ev.PulseID] = ev
+		}
+	}
+	if dueByPulse[pulseA.ID].ID != aRows[0].id || dueByPulse[pulseB.ID].PulseID != pulseB.ID {
+		t.Fatalf("unexpected head-of-line due events: %+v", dueByPulse)
+	}
+
+	// Fail pulseA event #1 with future backoff -> FetchDueOutboxEvents must NOT release pulseA event #2!
+	future := time.Now().UTC().Add(5 * time.Minute)
+	if err := outboxRepo.MarkOutboxEventFailed(ctx, aRows[0].id, "broker refused", future); err != nil {
+		t.Fatalf("MarkOutboxEventFailed failed: %v", err)
+	}
+	dueAfterFail, err := outboxRepo.FetchDueOutboxEvents(ctx, 20)
+	if err != nil {
+		t.Fatalf("FetchDueOutboxEvents after failure failed: %v", err)
+	}
+	for _, ev := range dueAfterFail {
+		if ev.PulseID == pulseA.ID {
+			t.Fatalf("expected pulseA event #2 to remain blocked behind failed event #1, got id=%d", ev.ID)
+		}
+	}
+
+	// Expire backoff for event #1, deliver it via MarkOutboxEventSent -> event #2 becomes due next.
+	if _, err := pool.Exec(ctx, `UPDATE public.outbox_events SET next_attempt_at = NOW() - INTERVAL '1 second' WHERE id = $1`, aRows[0].id); err != nil {
+		t.Fatalf("rewind next_attempt_at failed: %v", err)
+	}
+	dueRetry, err := outboxRepo.FetchDueOutboxEvents(ctx, 20)
+	if err != nil {
+		t.Fatalf("FetchDueOutboxEvents retry failed: %v", err)
+	}
+	var retriedFirst bool
+	for _, ev := range dueRetry {
+		if ev.ID == aRows[0].id {
+			retriedFirst = true
+			if ev.Attempts != 1 || ev.LastError != "broker refused" {
+				t.Fatalf("expected attempts=1 and last_error persisted, got attempts=%d last_error=%q", ev.Attempts, ev.LastError)
+			}
+		}
+	}
+	if !retriedFirst {
+		t.Fatalf("expected pulseA event #1 (%d) to be due again after backoff elapsed", aRows[0].id)
+	}
+
+	if err := outboxRepo.MarkOutboxEventSent(ctx, aRows[0].id); err != nil {
+		t.Fatalf("MarkOutboxEventSent failed: %v", err)
+	}
+	dueSecond, err := outboxRepo.FetchDueOutboxEvents(ctx, 20)
+	if err != nil {
+		t.Fatalf("FetchDueOutboxEvents for second event failed: %v", err)
+	}
+	var unlockedSecond bool
+	for _, ev := range dueSecond {
+		if ev.ID == aRows[1].id {
+			unlockedSecond = true
+		}
+	}
+	if !unlockedSecond {
+		t.Fatalf("expected pulseA event #2 (%d) to unlock once event #1 was marked sent", aRows[1].id)
 	}
 }

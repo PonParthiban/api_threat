@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"alienvault-collector/internal/clickhouse"
 	"alienvault-collector/internal/config"
 	"alienvault-collector/internal/database"
 	"alienvault-collector/internal/httpapi"
@@ -43,13 +44,32 @@ func main() {
 	queryRepo := repository.NewPulseQueryRepository(db)
 	queryService := services.NewPulseQueryService(queryRepo, cfg.QueryTimeout)
 
+	var analyticsReader clickhouse.AnalyticsReader
+	analyticsCfg, err := config.LoadAnalyticsConfig(cfg.WriteTimeout)
+	if err != nil {
+		log.Fatal("Analytics configuration error:", err)
+	}
+	if analyticsCfg.ClickHouseURL != "" {
+		chCtx, cancelCH := context.WithTimeout(rootCtx, dbConnectTimeout)
+		chStore, chErr := clickhouse.Connect(chCtx, analyticsCfg.ClickHouseURL)
+		cancelCH()
+		if chErr != nil {
+			// Existing PostgreSQL REST endpoints and dashboard continue working when ClickHouse is down.
+			log.Printf("ClickHouse analytics unavailable at startup (continuing with PostgreSQL API only): %v", chErr)
+		} else {
+			defer chStore.Close()
+			analyticsReader = chStore
+		}
+	}
+	analyticsService := services.NewClickHouseQueryService(analyticsReader, analyticsCfg.QueryTimeout)
+
 	uiFS, hasUI := web.DistFS()
 	if hasUI {
 		log.Println("Serving embedded React UI from web/dist")
 	} else {
 		log.Println("Embedded UI not found (web/dist not built); serving API endpoints only")
 	}
-	router := httpapi.NewRouterWithUI(queryService, uiFS, hasUI)
+	router := httpapi.NewRouterWithAnalytics(queryService, analyticsService, uiFS, hasUI)
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,

@@ -34,24 +34,35 @@ type healthResponse struct {
 	Database string `json:"database"`
 }
 
-// Handler exposes read-only REST endpoints backed by services.QueryService.
+// Handler exposes read-only REST endpoints backed by services.QueryService and optional AnalyticsQueryService.
 type Handler struct {
-	svc services.QueryService
+	svc       services.QueryService
+	analytics services.AnalyticsQueryService
 }
 
 // NewRouter builds a net/http ServeMux with all read-only Stage 5 API endpoints.
 func NewRouter(svc services.QueryService) http.Handler {
-	return newRouter(svc, nil, false)
+	return newRouter(svc, nil, nil, false)
 }
 
 // NewRouterWithUI builds a net/http ServeMux with Stage 5 API endpoints plus an
 // embedded static UI filesystem (when hasUI is true).
 func NewRouterWithUI(svc services.QueryService, uiFS fs.FS, hasUI bool) http.Handler {
-	return newRouter(svc, uiFS, hasUI)
+	return newRouter(svc, nil, uiFS, hasUI)
 }
 
-func newRouter(svc services.QueryService, uiFS fs.FS, hasUI bool) http.Handler {
-	h := &Handler{svc: svc}
+// NewRouterWithAnalytics builds a net/http ServeMux including Stage 7 ClickHouse analytics endpoints.
+func NewRouterWithAnalytics(
+	svc services.QueryService,
+	analytics services.AnalyticsQueryService,
+	uiFS fs.FS,
+	hasUI bool,
+) http.Handler {
+	return newRouter(svc, analytics, uiFS, hasUI)
+}
+
+func newRouter(svc services.QueryService, analytics services.AnalyticsQueryService, uiFS fs.FS, hasUI bool) http.Handler {
+	h := &Handler{svc: svc, analytics: analytics}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", h.handleHealth)
@@ -60,6 +71,19 @@ func newRouter(svc services.QueryService, uiFS fs.FS, hasUI bool) http.Handler {
 	mux.HandleFunc("GET /api/v1/pulses/{id}", h.handleGetPulse)
 	mux.HandleFunc("GET /api/v1/pulses/{id}/indicators", h.handleListPulseIndicators)
 	mux.HandleFunc("GET /api/v1/indicators", h.handleLookupIndicator)
+	mux.HandleFunc("GET /api/v1/analytics/pulses-over-time", h.handleAnalyticsPulsesOverTime)
+	mux.HandleFunc("GET /api/v1/analytics/indicator-types", h.handleAnalyticsBreakdown(services.DefaultAnalyticsTypeLimit, services.MaxAnalyticsTypeLimit, func(a services.AnalyticsQueryService, r *http.Request, limit int) ([]models.CategoryCount, error) {
+		return a.IndicatorTypes(r.Context(), limit)
+	}))
+	mux.HandleFunc("GET /api/v1/analytics/malware-families", h.handleAnalyticsBreakdown(services.DefaultAnalyticsTopLimit, services.MaxAnalyticsTopLimit, func(a services.AnalyticsQueryService, r *http.Request, limit int) ([]models.CategoryCount, error) {
+		return a.TopMalwareFamilies(r.Context(), limit)
+	}))
+	mux.HandleFunc("GET /api/v1/analytics/countries", h.handleAnalyticsBreakdown(services.DefaultAnalyticsTopLimit, services.MaxAnalyticsTopLimit, func(a services.AnalyticsQueryService, r *http.Request, limit int) ([]models.CategoryCount, error) {
+		return a.TopCountries(r.Context(), limit)
+	}))
+	mux.HandleFunc("GET /api/v1/analytics/industries", h.handleAnalyticsBreakdown(services.DefaultAnalyticsTopLimit, services.MaxAnalyticsTopLimit, func(a services.AnalyticsQueryService, r *http.Request, limit int) ([]models.CategoryCount, error) {
+		return a.TopIndustries(r.Context(), limit)
+	}))
 	mux.HandleFunc("GET /api/", h.handleNotFound)
 
 	if hasUI && uiFS != nil {
@@ -126,6 +150,7 @@ func (h *Handler) handleListPulses(w http.ResponseWriter, r *http.Request) {
 		q,
 		"limit",
 		"offset",
+		"q",
 		"tag",
 		"country",
 		"industry",
@@ -247,12 +272,94 @@ func (h *Handler) writeServiceError(w http.ResponseWriter, err error) {
 	case errors.Is(err, services.ErrInvalidInput):
 		msg := strings.TrimPrefix(err.Error(), services.ErrInvalidInput.Error()+": ")
 		writeError(w, http.StatusBadRequest, "bad_request", msg)
+	case errors.Is(err, services.ErrAnalyticsUnavailable):
+		log.Printf("Analytics query unavailable: %v", err)
+		writeError(w, http.StatusServiceUnavailable, "analytics_unavailable", "analytics service unavailable")
 	case errors.Is(err, repository.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "resource not found")
 	default:
 		log.Printf("Internal API error: %v", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
 	}
+}
+
+func (h *Handler) handleAnalyticsPulsesOverTime(w http.ResponseWriter, r *http.Request) {
+	days, err := parseBoundedIntQueryParam(r.URL.Query(), "days", services.DefaultAnalyticsDays, 1, services.MaxAnalyticsDays)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if h.analytics == nil {
+		writeError(w, http.StatusServiceUnavailable, "analytics_unavailable", "analytics service unavailable")
+		return
+	}
+
+	results, err := h.analytics.PulsesOverTime(r.Context(), days)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Results []models.TimelinePoint `json:"results"`
+		Days    int                    `json:"days"`
+	}{
+		Results: results,
+		Days:    days,
+	})
+}
+
+func (h *Handler) handleAnalyticsBreakdown(
+	defaultLimit int,
+	maxLimit int,
+	queryFn func(services.AnalyticsQueryService, *http.Request, int) ([]models.CategoryCount, error),
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		limit, err := parseBoundedIntQueryParam(r.URL.Query(), "limit", defaultLimit, 1, maxLimit)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		if h.analytics == nil {
+			writeError(w, http.StatusServiceUnavailable, "analytics_unavailable", "analytics service unavailable")
+			return
+		}
+
+		results, err := queryFn(h.analytics, r, limit)
+		if err != nil {
+			h.writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Results []models.CategoryCount `json:"results"`
+			Limit   int                    `json:"limit"`
+		}{
+			Results: results,
+			Limit:   limit,
+		})
+	}
+}
+
+func parseBoundedIntQueryParam(q url.Values, key string, fallback, minVal, maxVal int) (int, error) {
+	for k := range q {
+		if k != key {
+			return 0, fmt.Errorf("unknown query parameter %q", k)
+		}
+	}
+	vals, exists := q[key]
+	if !exists {
+		return fallback, nil
+	}
+	if len(vals) != 1 {
+		return 0, fmt.Errorf("query parameter %q must be specified at most once", key)
+	}
+	parsed, err := strconv.Atoi(strings.TrimSpace(vals[0]))
+	if err != nil {
+		return 0, fmt.Errorf("invalid %q parameter: must be an integer", key)
+	}
+	if parsed < minVal || parsed > maxVal {
+		return 0, fmt.Errorf("%q must be between %d and %d", key, minVal, maxVal)
+	}
+	return parsed, nil
 }
 
 func rejectAllQueryParams(q url.Values) error {
@@ -266,6 +373,9 @@ func parsePulseFilterParams(q url.Values) (models.PulseFilterParams, error) {
 	var params models.PulseFilterParams
 	var err error
 
+	if params.Search, err = singleQueryValue(q, "q"); err != nil {
+		return params, err
+	}
 	if params.Tag, err = singleQueryValue(q, "tag"); err != nil {
 		return params, err
 	}
