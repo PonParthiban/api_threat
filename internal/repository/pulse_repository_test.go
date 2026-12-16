@@ -12,25 +12,52 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-type execCall struct {
+type queryCall struct {
 	sql  string
 	args []any
 }
 
+type fakeRow struct {
+	inserted bool
+	err      error
+}
+
+func (r fakeRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	if len(dest) > 0 {
+		if b, ok := dest[0].(*bool); ok {
+			*b = r.inserted
+		}
+	}
+	return nil
+}
+
 type fakeTx struct {
 	pgx.Tx
+	queryRowFn     func(ctx context.Context, sql string, args ...any) pgx.Row
 	execFn         func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 	commitErr      error
 	rollbackErr    error
-	execCalls      []execCall
+	queryRowCalls  []queryCall
+	execCalls      []queryCall
 	commitCalls    int
 	rollbackCalls  int
 	rollbackCtxErr error
 	closed         bool
 }
 
+func (f *fakeTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	f.queryRowCalls = append(f.queryRowCalls, queryCall{sql: sql, args: args})
+	if f.queryRowFn != nil {
+		return f.queryRowFn(ctx, sql, args...)
+	}
+	return fakeRow{inserted: true}
+}
+
 func (f *fakeTx) Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error) {
-	f.execCalls = append(f.execCalls, execCall{sql: sql, args: arguments})
+	f.execCalls = append(f.execCalls, queryCall{sql: sql, args: arguments})
 	if f.execFn != nil {
 		return f.execFn(ctx, sql, arguments...)
 	}
@@ -60,6 +87,10 @@ type fakeTxBeginner struct {
 	tx         *fakeTx
 	beginErr   error
 	beginCalls int
+}
+
+func (f *fakeTxBeginner) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return fakeRow{err: errors.New("unexpected non-transactional QueryRow call")}
 }
 
 func (f *fakeTxBeginner) Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error) {
@@ -108,8 +139,12 @@ func TestSavePulseWithIndicators_Success(t *testing.T) {
 	repo := NewPulseRepository(pool)
 
 	pulse := samplePulse()
-	if err := repo.SavePulseWithIndicators(context.Background(), pulse); err != nil {
+	res, err := repo.SavePulseWithResult(context.Background(), pulse)
+	if err != nil {
 		t.Fatalf("expected nil error, got %v", err)
+	}
+	if res.Outcome != PulseInserted || res.IndicatorsProcessed != 2 {
+		t.Fatalf("unexpected result: %+v", res)
 	}
 
 	if pool.beginCalls != 1 {
@@ -121,20 +156,20 @@ func TestSavePulseWithIndicators_Success(t *testing.T) {
 	if tx.rollbackCalls != 1 {
 		t.Fatalf("expected deferred Rollback call, got %d", tx.rollbackCalls)
 	}
-	if len(tx.execCalls) != 3 {
-		t.Fatalf("expected 3 Exec calls (1 pulse + 2 indicators), got %d", len(tx.execCalls))
+	if len(tx.queryRowCalls) != 1 || !strings.Contains(tx.queryRowCalls[0].sql, "INSERT INTO pulses") {
+		t.Fatalf("expected 1 pulse upsert QueryRow call, got %+v", tx.queryRowCalls)
 	}
-	if !strings.Contains(tx.execCalls[0].sql, "INSERT INTO pulses") {
-		t.Fatalf("expected first query to insert pulse, got %s", tx.execCalls[0].sql)
+	if len(tx.execCalls) != 2 {
+		t.Fatalf("expected 2 indicator Exec calls, got %d", len(tx.execCalls))
 	}
-	if !strings.Contains(tx.execCalls[1].sql, "INSERT INTO indicators") {
-		t.Fatalf("expected second query to insert indicator, got %s", tx.execCalls[1].sql)
+	if !strings.Contains(tx.execCalls[0].sql, "INSERT INTO indicators") {
+		t.Fatalf("expected indicator upsert SQL, got %s", tx.execCalls[0].sql)
 	}
-	if isActive, ok := tx.execCalls[1].args[4].(bool); !ok || !isActive {
-		t.Fatalf("expected first indicator is_active=true, got %v", tx.execCalls[1].args[4])
+	if isActive, ok := tx.execCalls[0].args[4].(bool); !ok || !isActive {
+		t.Fatalf("expected first indicator is_active=true, got %v", tx.execCalls[0].args[4])
 	}
-	if isActive, ok := tx.execCalls[2].args[4].(bool); !ok || isActive {
-		t.Fatalf("expected second indicator is_active=false, got %v", tx.execCalls[2].args[4])
+	if isActive, ok := tx.execCalls[1].args[4].(bool); !ok || isActive {
+		t.Fatalf("expected second indicator is_active=false, got %v", tx.execCalls[1].args[4])
 	}
 }
 
@@ -149,11 +184,108 @@ func TestSavePulseWithIndicators_NoIndicators(t *testing.T) {
 	if err := repo.SavePulseWithIndicators(context.Background(), pulse); err != nil {
 		t.Fatalf("expected nil error, got %v", err)
 	}
-	if len(tx.execCalls) != 1 {
-		t.Fatalf("expected 1 Exec call, got %d", len(tx.execCalls))
+	if len(tx.queryRowCalls) != 1 {
+		t.Fatalf("expected 1 pulse QueryRow call, got %d", len(tx.queryRowCalls))
+	}
+	if len(tx.execCalls) != 0 {
+		t.Fatalf("expected 0 indicator Exec calls, got %d", len(tx.execCalls))
 	}
 	if tx.commitCalls != 1 {
 		t.Fatalf("expected 1 Commit call, got %d", tx.commitCalls)
+	}
+}
+
+func TestSavePulseWithResult_UnchangedSkipsIndicators(t *testing.T) {
+	tx := &fakeTx{
+		queryRowFn: func(ctx context.Context, sql string, args ...any) pgx.Row {
+			return fakeRow{err: pgx.ErrNoRows}
+		},
+	}
+	pool := &fakeTxBeginner{tx: tx}
+	repo := NewPulseRepository(pool)
+
+	res, err := repo.SavePulseWithResult(context.Background(), samplePulse())
+	if err != nil {
+		t.Fatalf("expected nil error, got %v", err)
+	}
+	if res.Outcome != PulseUnchanged {
+		t.Fatalf("expected PulseUnchanged, got %q", res.Outcome)
+	}
+	if len(tx.execCalls) != 0 {
+		t.Fatalf("expected 0 indicator Exec calls for unchanged pulse, got %d", len(tx.execCalls))
+	}
+	if tx.commitCalls != 1 {
+		t.Fatalf("expected Commit to still succeed cleanly, got %d", tx.commitCalls)
+	}
+}
+
+func TestSavePulseWithResult_UpdatedPrunesRemovedIndicators(t *testing.T) {
+	tx := &fakeTx{
+		queryRowFn: func(ctx context.Context, sql string, args ...any) pgx.Row {
+			return fakeRow{inserted: false}
+		},
+		execFn: func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+			if strings.Contains(sql, "DELETE FROM indicators") {
+				return pgconn.NewCommandTag("DELETE 3"), nil
+			}
+			return pgconn.CommandTag{}, nil
+		},
+	}
+	pool := &fakeTxBeginner{tx: tx}
+	repo := NewPulseRepository(pool)
+
+	res, err := repo.SavePulseWithResult(context.Background(), samplePulse())
+	if err != nil {
+		t.Fatalf("expected nil error, got %v", err)
+	}
+	if res.Outcome != PulseUpdated || res.IndicatorsProcessed != 2 || res.IndicatorsPruned != 3 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if len(tx.execCalls) != 3 {
+		t.Fatalf("expected 2 indicator upserts + 1 prune delete, got %d", len(tx.execCalls))
+	}
+	if !strings.Contains(tx.execCalls[2].sql, "DELETE FROM indicators") {
+		t.Fatalf("expected final Exec to prune removed indicators, got %s", tx.execCalls[2].sql)
+	}
+
+	// Updating to zero indicators deletes all indicators for the pulse.
+	tx.execCalls = nil
+	emptyPulse := samplePulse()
+	emptyPulse.Indicators = nil
+	if _, err := repo.SavePulseWithResult(context.Background(), emptyPulse); err != nil {
+		t.Fatalf("expected nil error on empty updated indicators, got %v", err)
+	}
+	if len(tx.execCalls) != 1 || !strings.Contains(tx.execCalls[0].sql, "DELETE FROM indicators WHERE pulse_id = $1") {
+		t.Fatalf("expected full delete for empty updated indicators, got %+v", tx.execCalls)
+	}
+}
+
+func TestDeduplicateIndicators(t *testing.T) {
+	pulse := samplePulse()
+	pulse.Indicators = append(pulse.Indicators, models.Indicator{
+		ID:        101,
+		Indicator: "192.0.2.99",
+		Type:      "IPv4",
+		IsActive:  0,
+		Created:   "2026-01-02T00:00:00Z",
+	})
+
+	tx := &fakeTx{}
+	pool := &fakeTxBeginner{tx: tx}
+	repo := NewPulseRepository(pool)
+
+	res, err := repo.SavePulseWithResult(context.Background(), pulse)
+	if err != nil {
+		t.Fatalf("expected nil error, got %v", err)
+	}
+	if res.IndicatorsProcessed != 2 {
+		t.Fatalf("expected 2 deduplicated indicators, got %d", res.IndicatorsProcessed)
+	}
+	if len(tx.execCalls) != 2 {
+		t.Fatalf("expected 2 Exec calls after deduplication, got %d", len(tx.execCalls))
+	}
+	if got := tx.execCalls[0].args[2]; got != "192.0.2.99" {
+		t.Fatalf("expected latest duplicate entry to win, got %v", got)
 	}
 }
 
@@ -167,7 +299,7 @@ func TestSavePulseWithIndicators_BeginError(t *testing.T) {
 	if !errors.Is(err, beginErr) {
 		t.Fatalf("expected error wrapping %v, got %v", beginErr, err)
 	}
-	if len(tx.execCalls) != 0 || tx.commitCalls != 0 || tx.rollbackCalls != 0 {
+	if len(tx.queryRowCalls) != 0 || len(tx.execCalls) != 0 || tx.commitCalls != 0 || tx.rollbackCalls != 0 {
 		t.Fatalf("expected no tx operations when Begin fails")
 	}
 }
@@ -175,8 +307,8 @@ func TestSavePulseWithIndicators_BeginError(t *testing.T) {
 func TestSavePulseWithIndicators_InsertPulseError_RollsBack(t *testing.T) {
 	insertErr := errors.New("pulse constraint error")
 	tx := &fakeTx{
-		execFn: func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-			return pgconn.CommandTag{}, insertErr
+		queryRowFn: func(ctx context.Context, sql string, args ...any) pgx.Row {
+			return fakeRow{err: insertErr}
 		},
 	}
 	pool := &fakeTxBeginner{tx: tx}
@@ -186,8 +318,8 @@ func TestSavePulseWithIndicators_InsertPulseError_RollsBack(t *testing.T) {
 	if !errors.Is(err, insertErr) {
 		t.Fatalf("expected error wrapping %v, got %v", insertErr, err)
 	}
-	if len(tx.execCalls) != 1 {
-		t.Fatalf("expected 1 Exec call before aborting, got %d", len(tx.execCalls))
+	if len(tx.queryRowCalls) != 1 || len(tx.execCalls) != 0 {
+		t.Fatalf("expected 1 QueryRow and 0 Exec calls before aborting, got %d QueryRow / %d Exec", len(tx.queryRowCalls), len(tx.execCalls))
 	}
 	if tx.commitCalls != 0 {
 		t.Fatalf("expected 0 Commit calls on failure, got %d", tx.commitCalls)
@@ -203,7 +335,7 @@ func TestSavePulseWithIndicators_InsertIndicatorError_RollsBack(t *testing.T) {
 	tx := &fakeTx{
 		execFn: func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 			callCount++
-			if callCount == 3 {
+			if callCount == 2 {
 				return pgconn.CommandTag{}, indicatorErr
 			}
 			return pgconn.CommandTag{}, nil
@@ -216,8 +348,8 @@ func TestSavePulseWithIndicators_InsertIndicatorError_RollsBack(t *testing.T) {
 	if !errors.Is(err, indicatorErr) {
 		t.Fatalf("expected error wrapping %v, got %v", indicatorErr, err)
 	}
-	if len(tx.execCalls) != 3 {
-		t.Fatalf("expected failure on 3rd Exec call, got %d calls", len(tx.execCalls))
+	if len(tx.execCalls) != 2 {
+		t.Fatalf("expected failure on 2nd indicator Exec call, got %d calls", len(tx.execCalls))
 	}
 	if tx.commitCalls != 0 {
 		t.Fatalf("expected 0 Commit calls on indicator failure, got %d", tx.commitCalls)
@@ -247,8 +379,8 @@ func TestSavePulseWithIndicators_RollbackErrorJoined(t *testing.T) {
 	rbErr := errors.New("rollback connection dropped")
 	tx := &fakeTx{
 		rollbackErr: rbErr,
-		execFn: func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-			return pgconn.CommandTag{}, insertErr
+		queryRowFn: func(ctx context.Context, sql string, args ...any) pgx.Row {
+			return fakeRow{err: insertErr}
 		},
 	}
 	pool := &fakeTxBeginner{tx: tx}
@@ -267,15 +399,11 @@ func TestSavePulseWithIndicators_CanceledMidTransactionStillRollsBack(t *testing
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	callCount := 0
 	tx := &fakeTx{
-		execFn: func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-			callCount++
-			if callCount == 1 {
-				// Simulate context cancellation after pulse insert succeeds.
-				cancel()
-			}
-			return pgconn.CommandTag{}, nil
+		queryRowFn: func(ctx context.Context, sql string, args ...any) pgx.Row {
+			// Simulate context cancellation after pulse upsert succeeds.
+			cancel()
+			return fakeRow{inserted: true}
 		},
 	}
 	pool := &fakeTxBeginner{tx: tx}
@@ -316,6 +444,9 @@ func TestSavePulseWithIndicators_PreCanceledContext(t *testing.T) {
 func TestRepository_NilGuards(t *testing.T) {
 	repo := NewPulseRepository(nil)
 	if err := repo.SavePulseWithIndicators(context.Background(), samplePulse()); err == nil {
+		t.Fatal("expected error for nil database pool")
+	}
+	if _, err := repo.SavePulseWithResult(context.Background(), samplePulse()); err == nil {
 		t.Fatal("expected error for nil database pool")
 	}
 	if err := InsertPulse(context.Background(), nil, samplePulse()); err == nil {

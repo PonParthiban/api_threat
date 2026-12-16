@@ -8,22 +8,27 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 )
 
 const (
-	DefaultPageLimit = 20
-	MinPageLimit     = 1
-	MaxPageLimit     = 100
-	DefaultMaxPages  = 0
+	DefaultPageLimit          = 20
+	MinPageLimit              = 1
+	MaxPageLimit              = 100
+	DefaultMaxPages           = 0
+	DefaultCollectionInterval = time.Duration(0)
+	DefaultRunTimeout         = 10 * time.Minute
 )
 
 // Config holds validated collector configuration loaded from environment variables.
 type Config struct {
-	APIKey    string
-	PageLimit int
-	MaxPages  int
+	APIKey             string
+	PageLimit          int
+	MaxPages           int
+	CollectionInterval time.Duration
+	RunTimeout         time.Duration
 }
 
 // Load reads and validates collector configuration from .env (if present) and environment variables.
@@ -33,9 +38,11 @@ func Load() (Config, error) {
 	}
 
 	cfg := Config{
-		APIKey:    strings.TrimSpace(os.Getenv("OTX_API_KEY")),
-		PageLimit: DefaultPageLimit,
-		MaxPages:  DefaultMaxPages,
+		APIKey:             strings.TrimSpace(os.Getenv("OTX_API_KEY")),
+		PageLimit:          DefaultPageLimit,
+		MaxPages:           DefaultMaxPages,
+		CollectionInterval: DefaultCollectionInterval,
+		RunTimeout:         DefaultRunTimeout,
 	}
 
 	if cfg.APIKey == "" {
@@ -62,6 +69,28 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("OTX_MAX_PAGES must be >= 0, got %d", maxPages)
 		}
 		cfg.MaxPages = maxPages
+	}
+
+	if rawInterval := strings.TrimSpace(os.Getenv("COLLECTION_INTERVAL")); rawInterval != "" {
+		interval, err := time.ParseDuration(rawInterval)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid COLLECTION_INTERVAL %q: %w", rawInterval, err)
+		}
+		if interval < 0 {
+			return Config{}, fmt.Errorf("COLLECTION_INTERVAL must be >= 0, got %s", interval)
+		}
+		cfg.CollectionInterval = interval
+	}
+
+	if rawTimeout := strings.TrimSpace(os.Getenv("COLLECTION_RUN_TIMEOUT")); rawTimeout != "" {
+		timeout, err := time.ParseDuration(rawTimeout)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid COLLECTION_RUN_TIMEOUT %q: %w", rawTimeout, err)
+		}
+		if timeout <= 0 {
+			return Config{}, fmt.Errorf("COLLECTION_RUN_TIMEOUT must be > 0, got %s", timeout)
+		}
+		cfg.RunTimeout = timeout
 	}
 
 	return cfg, nil

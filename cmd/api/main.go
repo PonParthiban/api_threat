@@ -17,6 +17,7 @@ import (
 	"alienvault-collector/internal/database"
 	"alienvault-collector/internal/models"
 	"alienvault-collector/internal/repository"
+	"alienvault-collector/internal/scheduler"
 	"alienvault-collector/internal/services"
 )
 
@@ -59,37 +60,74 @@ func main() {
 	pulseRepo := repository.NewPulseRepository(db)
 	pulseService := services.NewPulseService(client, pulseRepo)
 
-	// 5. Fetch all subscribed pulse pages and persist atomically per pulse
+	// 5. Run once or on a recurring schedule depending on COLLECTION_INTERVAL
+	if cfg.CollectionInterval <= 0 {
+		runCtx := rootCtx
+		var cancelRun context.CancelFunc
+		if cfg.RunTimeout > 0 {
+			runCtx, cancelRun = context.WithTimeout(rootCtx, cfg.RunTimeout)
+		}
+
+		err := collectOnce(runCtx, pulseService, cfg.MaxPages)
+		if cancelRun != nil {
+			cancelRun()
+		}
+		if err != nil {
+			db.Close()
+			stop()
+			log.Fatalf("Collection failed: %v", err)
+		}
+
+		fmt.Println("Collection completed!")
+		return
+	}
+
+	sched, err := scheduler.New(cfg.CollectionInterval, cfg.RunTimeout, func(ctx context.Context) error {
+		return collectOnce(ctx, pulseService, cfg.MaxPages)
+	})
+	if err != nil {
+		db.Close()
+		stop()
+		log.Fatalf("Failed to initialize scheduler: %v", err)
+	}
+
+	log.Printf("Starting scheduled collection every %s (run timeout: %s)", cfg.CollectionInterval, cfg.RunTimeout)
+	if err := sched.Start(rootCtx); err != nil {
+		db.Close()
+		stop()
+		log.Fatalf("Scheduler failed: %v", err)
+	}
+	log.Println("Collection scheduler stopped cleanly.")
+}
+
+func collectOnce(ctx context.Context, pulseService *services.PulseService, maxPages int) error {
 	fmt.Println("\nFetching pulses from AlienVault...")
 
-	summary, collectErr := pulseService.CollectPulses(rootCtx, services.CollectOptions{
+	summary, collectErr := pulseService.CollectPulses(ctx, services.CollectOptions{
 		TxTimeout: dbTxTimeout,
-		MaxPages:  cfg.MaxPages,
+		MaxPages:  maxPages,
 		OnPulseSaved: func(pulse models.Pulse) {
 			fmt.Println("\nSaved Pulse:", pulse.Name)
 			fmt.Println("Indicators:", len(pulse.Indicators))
 		},
 	})
 
-	// 6. Final summary
 	fmt.Println("\n================================")
 	fmt.Println("       COLLECTION SUMMARY")
 	fmt.Println("================================")
 	fmt.Println("Total available pulses:", summary.TotalAvailable)
 	fmt.Println("Pages fetched:", summary.PagesFetched)
 	fmt.Println("Pulses fetched:", summary.PulsesFetched)
-	fmt.Println("Pulses saved:", summary.PulsesSaved)
+	fmt.Println("Pulses inserted:", summary.PulsesInserted)
+	fmt.Println("Pulses updated:", summary.PulsesUpdated)
+	fmt.Println("Pulses unchanged:", summary.PulsesUnchanged)
+	fmt.Println("Pulses deduplicated (in-run):", summary.PulsesDeduplicated)
 	fmt.Println("Pulses failed:", summary.PulsesFailed)
 	fmt.Println("Indicators processed:", summary.IndicatorsSaved)
+	fmt.Println("Indicators pruned:", summary.IndicatorsPruned)
 	fmt.Println("================================")
 
-	if err := collectionResultError(summary, collectErr); err != nil {
-		db.Close()
-		stop()
-		log.Fatalf("Collection failed: %v", err)
-	}
-
-	fmt.Println("Collection completed!")
+	return collectionResultError(summary, collectErr)
 }
 
 func collectionResultError(summary services.CollectSummary, collectErr error) error {

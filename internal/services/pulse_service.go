@@ -32,12 +32,25 @@ type CollectOptions struct {
 
 // CollectSummary reports counts across all pages processed in a collection run.
 type CollectSummary struct {
-	TotalAvailable  int
-	PagesFetched    int
-	PulsesFetched   int
-	PulsesSaved     int
-	PulsesFailed    int
-	IndicatorsSaved int
+	TotalAvailable     int
+	PagesFetched       int
+	PulsesFetched      int
+	PulsesInserted     int
+	PulsesUpdated      int
+	PulsesUnchanged    int
+	PulsesDeduplicated int
+	PulsesSaved        int
+	PulsesFailed       int
+	IndicatorsSaved    int
+	IndicatorsPruned   int64
+}
+
+type seenPulseInfo struct {
+	modified    string
+	name        string
+	description string
+	authorName  string
+	tlp         string
 }
 
 // PulseService orchestrates fetching, parsing, and persisting AlienVault OTX pulses.
@@ -71,6 +84,7 @@ func (s *PulseService) CollectPulses(ctx context.Context, opts CollectOptions) (
 	}
 
 	visited := make(map[string]struct{})
+	seenPulses := make(map[string]seenPulseInfo)
 	pageURL := ""
 
 	for {
@@ -89,7 +103,7 @@ func (s *PulseService) CollectPulses(ctx context.Context, opts CollectOptions) (
 		}
 		summary.PulsesFetched += len(response.Results)
 
-		if err := s.savePagePulses(ctx, txTimeout, response.Results, &summary, opts.OnPulseSaved); err != nil {
+		if err := s.savePagePulses(ctx, txTimeout, response.Results, seenPulses, &summary, opts.OnPulseSaved); err != nil {
 			return summary, err
 		}
 
@@ -132,6 +146,7 @@ func (s *PulseService) savePagePulses(
 	ctx context.Context,
 	txTimeout time.Duration,
 	pulses []models.Pulse,
+	seenPulses map[string]seenPulseInfo,
 	summary *CollectSummary,
 	onSaved func(models.Pulse),
 ) error {
@@ -140,8 +155,13 @@ func (s *PulseService) savePagePulses(
 			return err
 		}
 
+		if prev, seen := seenPulses[pulse.ID]; seen && isDuplicateOrOlderInRun(prev, pulse) {
+			summary.PulsesDeduplicated++
+			continue
+		}
+
 		txCtx, cancel := context.WithTimeout(ctx, txTimeout)
-		err := s.repo.SavePulseWithIndicators(txCtx, pulse)
+		res, err := s.repo.SavePulseWithResult(txCtx, pulse)
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -152,14 +172,78 @@ func (s *PulseService) savePagePulses(
 			continue
 		}
 
-		summary.PulsesSaved++
-		summary.IndicatorsSaved += len(pulse.Indicators)
-		if onSaved != nil {
+		seenPulses[pulse.ID] = seenPulseInfo{
+			modified:    pulse.Modified,
+			name:        pulse.Name,
+			description: pulse.Description,
+			authorName:  pulse.AuthorName,
+			tlp:         pulse.TLP,
+		}
+
+		switch res.Outcome {
+		case repository.PulseInserted:
+			summary.PulsesInserted++
+			summary.PulsesSaved++
+			summary.IndicatorsSaved += res.IndicatorsProcessed
+		case repository.PulseUpdated:
+			summary.PulsesUpdated++
+			summary.PulsesSaved++
+			summary.IndicatorsSaved += res.IndicatorsProcessed
+			summary.IndicatorsPruned += res.IndicatorsPruned
+		case repository.PulseUnchanged:
+			summary.PulsesUnchanged++
+		default:
+			summary.PulsesSaved++
+			summary.IndicatorsSaved += res.IndicatorsProcessed
+		}
+
+		if res.Outcome != repository.PulseUnchanged && onSaved != nil {
 			onSaved(pulse)
 		}
 	}
 
 	return nil
+}
+
+func isDuplicateOrOlderInRun(prev seenPulseInfo, curr models.Pulse) bool {
+	sameMetadata := prev.name == curr.Name &&
+		prev.description == curr.Description &&
+		prev.authorName == curr.AuthorName &&
+		prev.tlp == curr.TLP
+
+	if prev.modified != "" && curr.Modified != "" {
+		prevTime, okPrev := parseOTXTime(prev.modified)
+		currTime, okCurr := parseOTXTime(curr.Modified)
+		if okPrev && okCurr {
+			if currTime.Before(prevTime) {
+				return true
+			}
+			if currTime.After(prevTime) {
+				return false
+			}
+			return sameMetadata
+		}
+	}
+
+	return prev.modified == curr.Modified && sameMetadata
+}
+
+func parseOTXTime(value string) (time.Time, bool) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05.999999",
+		"2006-01-02T15:04:05",
+	} {
+		if t, err := time.Parse(layout, trimmed); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
 }
 
 // ParsePulses unmarshals a raw OTX API page payload into an APIResponse.

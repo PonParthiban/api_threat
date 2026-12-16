@@ -233,3 +233,116 @@ func TestIntegration_SavePulseWithIndicators_RollsBackOnIndicatorFailure(t *test
 		t.Fatalf("expected 0 indicator rows after rollback, got %d", indicatorCount)
 	}
 }
+
+func TestIntegration_SavePulseWithResult_DeduplicatesAndUpdates(t *testing.T) {
+	pool := openTestPool(t)
+	repo := NewPulseRepository(pool)
+
+	pulseID := fmt.Sprintf("test-pulse-dedup-%d", time.Now().UnixNano())
+	cleanupTestPulse(t, pool, pulseID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Initial insert (modified = T2).
+	initial := models.Pulse{
+		ID:          pulseID,
+		Name:        "Initial Pulse",
+		Description: "v1",
+		AuthorName:  "alice",
+		TLP:         "white",
+		Created:     "2026-01-01T00:00:00Z",
+		Modified:    "2026-01-02T00:00:00Z",
+		Indicators: []models.Indicator{
+			{ID: 301, Indicator: "192.0.2.10", Type: "IPv4", IsActive: 1, Created: "2026-01-01T00:00:00Z"},
+			{ID: 302, Indicator: "remove-me.invalid", Type: "domain", IsActive: 1, Created: "2026-01-01T00:00:00Z"},
+		},
+	}
+	res1, err := repo.SavePulseWithResult(ctx, initial)
+	if err != nil {
+		t.Fatalf("initial SavePulseWithResult failed: %v", err)
+	}
+	if res1.Outcome != PulseInserted || res1.IndicatorsProcessed != 2 {
+		t.Fatalf("expected PulseInserted with 2 indicators, got %+v", res1)
+	}
+
+	// 2. Identical re-fetch is deduplicated (unchanged).
+	res2, err := repo.SavePulseWithResult(ctx, initial)
+	if err != nil {
+		t.Fatalf("unchanged SavePulseWithResult failed: %v", err)
+	}
+	if res2.Outcome != PulseUnchanged {
+		t.Fatalf("expected PulseUnchanged on identical re-fetch, got %+v", res2)
+	}
+
+	// 3. Stale pulse (modified = T1 < T2) must NOT overwrite newer data.
+	stale := initial
+	stale.Name = "Stale Overwrite Attempt"
+	stale.Modified = "2026-01-01T12:00:00Z"
+	stale.Indicators = []models.Indicator{
+		{ID: 301, Indicator: "192.0.2.99", Type: "IPv4", IsActive: 0, Created: "2026-01-01T00:00:00Z"},
+	}
+	res3, err := repo.SavePulseWithResult(ctx, stale)
+	if err != nil {
+		t.Fatalf("stale SavePulseWithResult failed: %v", err)
+	}
+	if res3.Outcome != PulseUnchanged {
+		t.Fatalf("expected PulseUnchanged for stale modified timestamp, got %+v", res3)
+	}
+
+	// 4. Newer pulse (modified = T3 > T2) updates pulse, updates indicator 301,
+	// deduplicates duplicate indicator 303 in-slice, and prunes removed indicator 302.
+	updated := models.Pulse{
+		ID:          pulseID,
+		Name:        "Updated Pulse",
+		Description: "v2",
+		AuthorName:  "alice",
+		TLP:         "amber",
+		Created:     "2026-01-01T00:00:00Z",
+		Modified:    "2026-01-03T00:00:00Z",
+		Indicators: []models.Indicator{
+			{ID: 301, Indicator: "192.0.2.10", Type: "IPv4", IsActive: 0, Created: "2026-01-01T00:00:00Z"},
+			{ID: 303, Indicator: "old-dup.invalid", Type: "domain", IsActive: 1, Created: "2026-01-03T00:00:00Z"},
+			{ID: 303, Indicator: "final-303.invalid", Type: "domain", IsActive: 1, Created: "2026-01-03T00:00:00Z"},
+		},
+	}
+	res4, err := repo.SavePulseWithResult(ctx, updated)
+	if err != nil {
+		t.Fatalf("updated SavePulseWithResult failed: %v", err)
+	}
+	if res4.Outcome != PulseUpdated || res4.IndicatorsProcessed != 2 || res4.IndicatorsPruned != 1 {
+		t.Fatalf("expected PulseUpdated (2 processed, 1 pruned), got %+v", res4)
+	}
+
+	var gotName, gotTLP string
+	if err := pool.QueryRow(ctx, `SELECT name, tlp FROM public.pulses WHERE id = $1`, pulseID).Scan(&gotName, &gotTLP); err != nil {
+		t.Fatalf("failed to query updated pulse: %v", err)
+	}
+	if gotName != "Updated Pulse" || gotTLP != "amber" {
+		t.Fatalf("unexpected updated pulse row: name=%q tlp=%q", gotName, gotTLP)
+	}
+
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.indicators WHERE pulse_id = $1`, pulseID).Scan(&count); err != nil {
+		t.Fatalf("failed to count indicators after update: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("expected 2 remaining indicators after prune, got %d", count)
+	}
+
+	var active301 bool
+	if err := pool.QueryRow(ctx, `SELECT is_active FROM public.indicators WHERE pulse_id = $1 AND id = 301`, pulseID).Scan(&active301); err != nil {
+		t.Fatalf("failed to query updated indicator 301: %v", err)
+	}
+	if active301 {
+		t.Fatal("expected indicator 301 is_active=false after update")
+	}
+
+	var val303 string
+	if err := pool.QueryRow(ctx, `SELECT indicator FROM public.indicators WHERE pulse_id = $1 AND id = 303`, pulseID).Scan(&val303); err != nil {
+		t.Fatalf("failed to query deduplicated indicator 303: %v", err)
+	}
+	if val303 != "final-303.invalid" {
+		t.Fatalf("expected deduplicated indicator 303 value 'final-303.invalid', got %q", val303)
+	}
+}
