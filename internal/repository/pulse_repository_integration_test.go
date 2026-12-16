@@ -1,0 +1,235 @@
+package repository
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"alienvault-collector/internal/models"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func openTestPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+
+	testDBURL := os.Getenv("TEST_DATABASE_URL")
+	if testDBURL == "" {
+		t.Skip("TEST_DATABASE_URL is not set; skipping PostgreSQL integration test")
+	}
+
+	if mainDBURL := os.Getenv("DATABASE_URL"); mainDBURL != "" && mainDBURL == testDBURL {
+		t.Fatalf("TEST_DATABASE_URL must not match DATABASE_URL")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	pool, err := pgxpool.New(ctx, testDBURL)
+	if err != nil {
+		t.Fatalf("failed to create test pgxpool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	if err := pool.Ping(ctx); err != nil {
+		t.Fatalf("failed to ping test PostgreSQL database: %v", err)
+	}
+
+	var currentDB string
+	if err := pool.QueryRow(ctx, `SELECT current_database()`).Scan(&currentDB); err != nil {
+		t.Fatalf("failed to verify test database name: %v", err)
+	}
+	if !strings.HasSuffix(currentDB, "_test") {
+		t.Fatalf("refusing to run integration tests against non-test database %q (must end with _test)", currentDB)
+	}
+
+	ensureTestSchema(t, ctx, pool)
+	return pool
+}
+
+func ensureTestSchema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+
+	var pulsesReg, indicatorsReg *string
+	err := pool.QueryRow(ctx, `SELECT to_regclass('public.pulses')::text, to_regclass('public.indicators')::text`).Scan(&pulsesReg, &indicatorsReg)
+	if err != nil {
+		t.Fatalf("failed to inspect test schema: %v", err)
+	}
+	if pulsesReg != nil && indicatorsReg != nil {
+		return
+	}
+
+	schemaSQL := `
+		CREATE TABLE IF NOT EXISTS public.pulses (
+			id text NOT NULL,
+			name text,
+			description text,
+			author_name text,
+			tlp text,
+			created timestamp with time zone,
+			modified timestamp with time zone,
+			CONSTRAINT pulses_pkey PRIMARY KEY (id)
+		);
+
+		CREATE TABLE IF NOT EXISTS public.indicators (
+			id bigint NOT NULL,
+			pulse_id text NOT NULL,
+			indicator text NOT NULL,
+			type text,
+			is_active boolean,
+			created timestamp with time zone,
+			CONSTRAINT indicators_pkey PRIMARY KEY (pulse_id, id),
+			CONSTRAINT indicators_pulse_id_fkey FOREIGN KEY (pulse_id) REFERENCES public.pulses(id) ON DELETE CASCADE
+		);
+	`
+
+	if _, err := pool.Exec(ctx, schemaSQL); err != nil {
+		t.Fatalf("failed to ensure test schema: %v", err)
+	}
+}
+
+func cleanupTestPulse(t *testing.T, pool *pgxpool.Pool, pulseID string) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		_, _ = pool.Exec(ctx, `DELETE FROM public.indicators WHERE pulse_id = $1`, pulseID)
+		_, _ = pool.Exec(ctx, `DELETE FROM public.pulses WHERE id = $1`, pulseID)
+	})
+}
+
+func TestIntegration_SavePulseWithIndicators_Commits(t *testing.T) {
+	pool := openTestPool(t)
+	repo := NewPulseRepository(pool)
+
+	pulse := samplePulse()
+	pulse.ID = fmt.Sprintf("test-pulse-commit-%d", time.Now().UnixNano())
+	cleanupTestPulse(t, pool, pulse.ID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := repo.SavePulseWithIndicators(ctx, pulse); err != nil {
+		t.Fatalf("SavePulseWithIndicators failed: %v", err)
+	}
+
+	var gotID, gotName, gotDesc, gotAuthor, gotTLP string
+	err := pool.QueryRow(
+		ctx,
+		`SELECT id, name, description, author_name, tlp FROM public.pulses WHERE id = $1`,
+		pulse.ID,
+	).Scan(&gotID, &gotName, &gotDesc, &gotAuthor, &gotTLP)
+	if err != nil {
+		t.Fatalf("failed to query committed pulse: %v", err)
+	}
+	if gotID != pulse.ID || gotName != pulse.Name || gotDesc != pulse.Description || gotAuthor != pulse.AuthorName || gotTLP != pulse.TLP {
+		t.Fatalf("committed pulse mismatch: got (%q, %q, %q, %q, %q)", gotID, gotName, gotDesc, gotAuthor, gotTLP)
+	}
+
+	var indicatorCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.indicators WHERE pulse_id = $1`, pulse.ID).Scan(&indicatorCount); err != nil {
+		t.Fatalf("failed to count committed indicators: %v", err)
+	}
+	if indicatorCount != len(pulse.Indicators) {
+		t.Fatalf("expected %d indicator rows, got %d", len(pulse.Indicators), indicatorCount)
+	}
+
+	var active101, active102 bool
+	if err := pool.QueryRow(ctx, `SELECT is_active FROM public.indicators WHERE pulse_id = $1 AND id = 101`, pulse.ID).Scan(&active101); err != nil {
+		t.Fatalf("failed to query indicator 101: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT is_active FROM public.indicators WHERE pulse_id = $1 AND id = 102`, pulse.ID).Scan(&active102); err != nil {
+		t.Fatalf("failed to query indicator 102: %v", err)
+	}
+	if !active101 || active102 {
+		t.Fatalf("unexpected is_active values: 101=%v, 102=%v", active101, active102)
+	}
+}
+
+func TestIntegration_SavePulseWithIndicators_RollsBackOnIndicatorFailure(t *testing.T) {
+	pool := openTestPool(t)
+	repo := NewPulseRepository(pool)
+
+	pulse := models.Pulse{
+		ID:          fmt.Sprintf("test-pulse-rollback-%d", time.Now().UnixNano()),
+		Name:        "Rollback Test Pulse",
+		Description: "Should roll back completely on second indicator error",
+		AuthorName:  "tester",
+		TLP:         "green",
+		Created:     "2026-01-01T00:00:00Z",
+		Modified:    "2026-01-02T00:00:00Z",
+		Indicators: []models.Indicator{
+			{
+				ID:        201,
+				Indicator: "198.51.100.1",
+				Type:      "IPv4",
+				IsActive:  1,
+				Created:   "2026-01-01T00:00:00Z",
+			},
+			{
+				ID:        202,
+				Indicator: "trigger-fail",
+				Type:      "domain",
+				IsActive:  1,
+				Created:   "2026-01-01T00:00:00Z",
+			},
+		},
+	}
+	cleanupTestPulse(t, pool, pulse.ID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Install a trigger that rejects only the second indicator for this test pulse,
+	// forcing a real PostgreSQL error mid-transaction after pulse + first indicator insert.
+	triggerSetupSQL := `
+		CREATE OR REPLACE FUNCTION public.test_fail_indicator()
+		RETURNS trigger AS $$
+		BEGIN
+			IF NEW.indicator = 'trigger-fail' THEN
+				RAISE EXCEPTION 'simulated indicator insert failure for pulse %', NEW.pulse_id;
+			END IF;
+			RETURN NEW;
+		END;
+		$$ LANGUAGE plpgsql;
+
+		DROP TRIGGER IF EXISTS trg_test_fail_indicator ON public.indicators;
+		CREATE TRIGGER trg_test_fail_indicator
+			BEFORE INSERT ON public.indicators
+			FOR EACH ROW
+			EXECUTE FUNCTION public.test_fail_indicator();
+	`
+	if _, err := pool.Exec(ctx, triggerSetupSQL); err != nil {
+		t.Fatalf("failed to create test failure trigger: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanCancel()
+		_, _ = pool.Exec(cleanCtx, `DROP TRIGGER IF EXISTS trg_test_fail_indicator ON public.indicators; DROP FUNCTION IF EXISTS public.test_fail_indicator();`)
+	})
+
+	err := repo.SavePulseWithIndicators(ctx, pulse)
+	if err == nil {
+		t.Fatal("expected SavePulseWithIndicators to fail on second indicator, got nil")
+	}
+
+	var pulseCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.pulses WHERE id = $1`, pulse.ID).Scan(&pulseCount); err != nil {
+		t.Fatalf("failed to count pulses after rollback: %v", err)
+	}
+	if pulseCount != 0 {
+		t.Fatalf("expected 0 pulse rows after rollback, got %d", pulseCount)
+	}
+
+	var indicatorCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.indicators WHERE pulse_id = $1`, pulse.ID).Scan(&indicatorCount); err != nil {
+		t.Fatalf("failed to count indicators after rollback: %v", err)
+	}
+	if indicatorCount != 0 {
+		t.Fatalf("expected 0 indicator rows after rollback, got %d", indicatorCount)
+	}
+}
