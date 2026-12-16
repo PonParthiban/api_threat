@@ -15,6 +15,7 @@ import (
 	"alienvault-collector/internal/httpapi"
 	"alienvault-collector/internal/repository"
 	"alienvault-collector/internal/services"
+	"alienvault-collector/web"
 )
 
 const (
@@ -41,7 +42,14 @@ func main() {
 
 	queryRepo := repository.NewPulseQueryRepository(db)
 	queryService := services.NewPulseQueryService(queryRepo, cfg.QueryTimeout)
-	router := httpapi.NewRouter(queryService)
+
+	uiFS, hasUI := web.DistFS()
+	if hasUI {
+		log.Println("Serving embedded React UI from web/dist")
+	} else {
+		log.Println("Embedded UI not found (web/dist not built); serving API endpoints only")
+	}
+	router := httpapi.NewRouterWithUI(queryService, uiFS, hasUI)
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,

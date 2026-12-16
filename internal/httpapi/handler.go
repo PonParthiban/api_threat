@@ -4,15 +4,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 
 	"alienvault-collector/internal/repository"
 	"alienvault-collector/internal/services"
 )
+
+const productionCSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
 
 type apiErrorBody struct {
 	Code    string `json:"code"`
@@ -33,8 +37,18 @@ type Handler struct {
 	svc services.QueryService
 }
 
-// NewRouter builds a net/http ServeMux with all read-only Stage 5 endpoints.
+// NewRouter builds a net/http ServeMux with all read-only Stage 5 API endpoints.
 func NewRouter(svc services.QueryService) http.Handler {
+	return newRouter(svc, nil, false)
+}
+
+// NewRouterWithUI builds a net/http ServeMux with Stage 5 API endpoints plus an
+// embedded static UI filesystem (when hasUI is true).
+func NewRouterWithUI(svc services.QueryService, uiFS fs.FS, hasUI bool) http.Handler {
+	return newRouter(svc, uiFS, hasUI)
+}
+
+func newRouter(svc services.QueryService, uiFS fs.FS, hasUI bool) http.Handler {
 	h := &Handler{svc: svc}
 
 	mux := http.NewServeMux()
@@ -43,9 +57,35 @@ func NewRouter(svc services.QueryService) http.Handler {
 	mux.HandleFunc("GET /api/v1/pulses/{id}", h.handleGetPulse)
 	mux.HandleFunc("GET /api/v1/pulses/{id}/indicators", h.handleListPulseIndicators)
 	mux.HandleFunc("GET /api/v1/indicators", h.handleLookupIndicator)
-	mux.HandleFunc("GET /", h.handleNotFound)
+	mux.HandleFunc("GET /api/", h.handleNotFound)
+
+	if hasUI && uiFS != nil {
+		mux.HandleFunc("GET /", h.handleStaticUI(uiFS))
+	} else {
+		mux.HandleFunc("GET /", h.handleNotFound)
+	}
 
 	return mux
+}
+
+func (h *Handler) handleStaticUI(uiFS fs.FS) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+		if clean == "" || clean == "." {
+			clean = "index.html"
+		}
+
+		info, err := fs.Stat(uiFS, clean)
+		if err != nil || info.IsDir() {
+			h.handleNotFound(w, r)
+			return
+		}
+
+		w.Header().Set("Content-Security-Policy", productionCSP)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		http.ServeFileFS(w, r, uiFS, clean)
+	}
 }
 
 func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"alienvault-collector/internal/models"
@@ -252,5 +253,55 @@ func TestHandler_GetPulseIndicatorsAndLookupSuccess(t *testing.T) {
 	router.ServeHTTP(recLookup, httptest.NewRequest(http.MethodGet, "/api/v1/indicators?value=192.0.2.1", nil))
 	if recLookup.Code != http.StatusOK || svc.capturedLookupValue != "192.0.2.1" || !strings.Contains(recLookup.Body.String(), `"total":1`) {
 		t.Fatalf("unexpected lookup response: %d %s", recLookup.Code, recLookup.Body.String())
+	}
+}
+
+func TestHandler_WithUI_ServesStaticAssetsAndCSP(t *testing.T) {
+	svc := &fakeQueryService{}
+	uiFS := fstest.MapFS{
+		"index.html":        {Data: []byte("<!doctype html><html><body>OK</body></html>")},
+		"assets/app-123.js": {Data: []byte("console.log('ok');")},
+	}
+	router := NewRouterWithUI(svc, uiFS, true)
+
+	// GET / serves index.html with same-origin CSP.
+	recRoot := httptest.NewRecorder()
+	router.ServeHTTP(recRoot, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recRoot.Code != http.StatusOK {
+		t.Fatalf("GET /: expected 200, got %d (%s)", recRoot.Code, recRoot.Body.String())
+	}
+	csp := recRoot.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "script-src 'self'") {
+		t.Fatalf("missing strict same-origin CSP header: %q", csp)
+	}
+	if recRoot.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options=nosniff")
+	}
+
+	// Static asset served cleanly with CSP.
+	recJS := httptest.NewRecorder()
+	router.ServeHTTP(recJS, httptest.NewRequest(http.MethodGet, "/assets/app-123.js", nil))
+	if recJS.Code != http.StatusOK || !strings.Contains(recJS.Body.String(), "console.log") {
+		t.Fatalf("GET /assets/app-123.js failed: %d %s", recJS.Code, recJS.Body.String())
+	}
+
+	// Unknown /api/ path still returns JSON 404 (not UI).
+	recAPI404 := httptest.NewRecorder()
+	router.ServeHTTP(recAPI404, httptest.NewRequest(http.MethodGet, "/api/v1/unknown", nil))
+	if recAPI404.Code != http.StatusNotFound || !strings.Contains(recAPI404.Body.String(), `"code":"not_found"`) {
+		t.Fatalf("expected JSON 404 for unknown /api path, got %d %s", recAPI404.Code, recAPI404.Body.String())
+	}
+
+	// Unbuilt UI fallback (hasUI=false) does not break /health or /api and returns 404 on /.
+	routerNoUI := NewRouterWithUI(svc, nil, false)
+	recNoUI := httptest.NewRecorder()
+	routerNoUI.ServeHTTP(recNoUI, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recNoUI.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on / when UI not built, got %d", recNoUI.Code)
+	}
+	recHealth := httptest.NewRecorder()
+	routerNoUI.ServeHTTP(recHealth, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if recHealth.Code != http.StatusOK {
+		t.Fatalf("expected /health 200 when UI not built, got %d", recHealth.Code)
 	}
 }
