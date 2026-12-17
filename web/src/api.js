@@ -89,22 +89,34 @@ export function fetchPulsesOverTime({ days = 30, signal }) {
   return requestJSON(`/api/v1/analytics/pulses-over-time?${params.toString()}`, signal);
 }
 
-export function fetchIndicatorTypes({ limit = 20, signal }) {
-  const params = new URLSearchParams({ limit: String(limit) });
+export function fetchIndicatorTypes({ days = 30, limit = 20, signal }) {
+  const params = new URLSearchParams({
+    days: String(days),
+    limit: String(limit),
+  });
   return requestJSON(`/api/v1/analytics/indicator-types?${params.toString()}`, signal);
 }
 
-export function fetchTopMalwareFamilies({ limit = 10, signal }) {
-  const params = new URLSearchParams({ limit: String(limit) });
+export function fetchTopMalwareFamilies({ days = 30, limit = 10, signal }) {
+  const params = new URLSearchParams({
+    days: String(days),
+    limit: String(limit),
+  });
   return requestJSON(`/api/v1/analytics/malware-families?${params.toString()}`, signal);
 }
 
-export function fetchTopCountries({ limit = 10, signal }) {
-  const params = new URLSearchParams({ limit: String(limit) });
+export function fetchTopCountries({ days = 30, limit = 10, signal }) {
+  const params = new URLSearchParams({
+    days: String(days),
+    limit: String(limit),
+  });
   return requestJSON(`/api/v1/analytics/countries?${params.toString()}`, signal);
 }
 
-export function fetchTopIndustries({ limit = 10, signal }) {
-  const params = new URLSearchParams({ limit: String(limit) });
+export function fetchTopIndustries({ days = 30, limit = 10, signal }) {
+  const params = new URLSearchParams({
+    days: String(days),
+    limit: String(limit),
+  });
   return requestJSON(`/api/v1/analytics/industries?${params.toString()}`, signal);
 }

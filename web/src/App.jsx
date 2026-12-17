@@ -38,6 +38,7 @@ import {
   QUICK_DAY_OPTIONS,
   summarizeBadges,
 } from "./pulseFilters.js";
+import { computeAnalyticsKPIs, formatWindowLabel } from "./analyticsHelpers.js";
 import { Sidebar } from "./components/Sidebar.jsx";
 import { Topbar } from "./components/Topbar.jsx";
 import {
@@ -1068,6 +1069,7 @@ function AnalyticsView({ days, limit, reloadNonce }) {
     loading: true,
     error: "",
     timeline: [],
+    granularity: days === 0 ? "month" : "day",
     indicatorTypes: [],
     malwareFamilies: [],
     countries: [],
@@ -1080,16 +1082,17 @@ function AnalyticsView({ days, limit, reloadNonce }) {
 
     Promise.all([
       fetchPulsesOverTime({ days, signal: controller.signal }),
-      fetchIndicatorTypes({ limit: 20, signal: controller.signal }),
-      fetchTopMalwareFamilies({ limit, signal: controller.signal }),
-      fetchTopCountries({ limit, signal: controller.signal }),
-      fetchTopIndustries({ limit, signal: controller.signal }),
+      fetchIndicatorTypes({ days, limit: 20, signal: controller.signal }),
+      fetchTopMalwareFamilies({ days, limit, signal: controller.signal }),
+      fetchTopCountries({ days, limit, signal: controller.signal }),
+      fetchTopIndustries({ days, limit, signal: controller.signal }),
     ])
       .then(([timelineRes, typesRes, malwareRes, countriesRes, industriesRes]) => {
         setState({
           loading: false,
           error: "",
           timeline: timelineRes.results || [],
+          granularity: timelineRes.granularity || (days === 0 ? "month" : "day"),
           indicatorTypes: typesRes.results || [],
           malwareFamilies: malwareRes.results || [],
           countries: countriesRes.results || [],
@@ -1111,10 +1114,12 @@ function AnalyticsView({ days, limit, reloadNonce }) {
     return () => controller.abort();
   }, [days, limit, reloadNonce]);
 
-  const pulsesInWindow = state.timeline.reduce((sum, pt) => sum + pt.count, 0);
-  const totalActiveIndicators = state.indicatorTypes.reduce((sum, item) => sum + item.count, 0);
-  const topType = state.indicatorTypes[0] || null;
-  const topMalware = state.malwareFamilies[0] || null;
+  const { pulsesInWindow, totalActiveIndicators, topType, topMalware } = computeAnalyticsKPIs({
+    timeline: state.timeline,
+    indicatorTypes: state.indicatorTypes,
+    malwareFamilies: state.malwareFamilies,
+  });
+  const windowLabel = formatWindowLabel(days);
 
   return (
     <>
@@ -1143,7 +1148,7 @@ function AnalyticsView({ days, limit, reloadNonce }) {
               </div>
               <div className="ts-kpi-value-row">
                 <span className="ts-kpi-value ts-mono">{pulsesInWindow.toLocaleString()}</span>
-                <span className="ts-kpi-meta">{days}d window</span>
+                <span className="ts-kpi-meta">{windowLabel}</span>
               </div>
             </article>
 
@@ -1156,7 +1161,7 @@ function AnalyticsView({ days, limit, reloadNonce }) {
                 <span className="ts-kpi-value ts-mono">
                   {totalActiveIndicators.toLocaleString()}
                 </span>
-                <span className="ts-kpi-meta">Non-deleted</span>
+                <span className="ts-kpi-meta">{windowLabel}</span>
               </div>
             </article>
 
@@ -1170,7 +1175,7 @@ function AnalyticsView({ days, limit, reloadNonce }) {
                   {topType ? topType.name : "—"}
                 </span>
                 <span className="ts-kpi-meta">
-                  {topType ? `${topType.count.toLocaleString()} IOCs` : "No data"}
+                  {topType ? `${topType.count.toLocaleString()} IOCs` : windowLabel}
                 </span>
               </div>
             </article>
@@ -1185,42 +1190,39 @@ function AnalyticsView({ days, limit, reloadNonce }) {
                   {topMalware ? topMalware.name : "—"}
                 </span>
                 <span className="ts-kpi-meta">
-                  {topMalware ? `${topMalware.count.toLocaleString()} pulses` : "No data"}
+                  {topMalware ? `${topMalware.count.toLocaleString()} pulses` : windowLabel}
                 </span>
               </div>
             </article>
           </section>
 
           <section className="ts-analytics-main-grid" aria-label="Time series and indicator mix">
-            <TimelineBarChart days={days} points={state.timeline} />
-            <IndicatorTypesDonutCard rows={state.indicatorTypes} />
+            <TimelineBarChart
+              days={days}
+              granularity={state.granularity}
+              points={state.timeline}
+            />
+            <IndicatorTypesDonutCard days={days} rows={state.indicatorTypes} />
           </section>
 
           <section className="ts-analytics-bars-grid" aria-label="Ranked threat distributions">
             <RankedBarCard
-              title="Indicator Types"
-              subtitle="Top active indicator classifications"
-              rows={state.indicatorTypes}
-              emptyLabel="No active indicators available."
-              tone="green"
-            />
-            <RankedBarCard
               title="Top Malware Families"
-              subtitle={`Top ${limit} malware families by pulse count`}
+              subtitle={`Top ${limit} malware families (${windowLabel})`}
               rows={state.malwareFamilies}
               emptyLabel="No malware family metadata recorded."
               tone="red"
             />
             <RankedBarCard
               title="Top Targeted Countries"
-              subtitle={`Top ${limit} targeted regions (case-normalized)`}
+              subtitle={`Top ${limit} targeted regions (${windowLabel})`}
               rows={state.countries}
               emptyLabel="No targeted country metadata recorded."
               tone="sky"
             />
             <RankedBarCard
               title="Top Targeted Industries"
-              subtitle={`Top ${limit} targeted sectors (case-normalized)`}
+              subtitle={`Top ${limit} targeted sectors (${windowLabel})`}
               rows={state.industries}
               emptyLabel="No targeted industry metadata recorded."
               tone="orange"
@@ -1359,6 +1361,7 @@ export default function App() {
             <option value={7}>Last 7 days</option>
             <option value={30}>Last 30 days</option>
             <option value={90}>Last 90 days</option>
+            <option value={0}>All time</option>
           </select>
         </label>
         <label className="ts-inline-label" htmlFor="analytics-limit">

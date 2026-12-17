@@ -25,10 +25,10 @@ var ErrAnalyticsUnavailable = errors.New("analytics service unavailable")
 // AnalyticsQueryService defines read-only ClickHouse threat analytics queries exposed via HTTP.
 type AnalyticsQueryService interface {
 	PulsesOverTime(ctx context.Context, days int) ([]models.TimelinePoint, error)
-	IndicatorTypes(ctx context.Context, limit int) ([]models.CategoryCount, error)
-	TopMalwareFamilies(ctx context.Context, limit int) ([]models.CategoryCount, error)
-	TopCountries(ctx context.Context, limit int) ([]models.CategoryCount, error)
-	TopIndustries(ctx context.Context, limit int) ([]models.CategoryCount, error)
+	IndicatorTypes(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
+	TopMalwareFamilies(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
+	TopCountries(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
+	TopIndustries(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
 }
 
 // ClickHouseQueryService validates query parameters, enforces timeouts, and queries ClickHouse.
@@ -50,10 +50,10 @@ func NewClickHouseQueryService(reader clickhouse.AnalyticsReader, queryTimeout t
 	}
 }
 
-// PulsesOverTime returns deduplicated daily pulse counts over the trailing days window.
+// PulsesOverTime returns deduplicated pulse counts over the trailing days window (0 means all time).
 func (s *ClickHouseQueryService) PulsesOverTime(ctx context.Context, days int) ([]models.TimelinePoint, error) {
-	if days < 1 || days > MaxAnalyticsDays {
-		return nil, fmt.Errorf("%w: days must be between 1 and %d", ErrInvalidInput, MaxAnalyticsDays)
+	if days < 0 || days > MaxAnalyticsDays {
+		return nil, fmt.Errorf("%w: days must be 0 (all time) or between 1 and %d", ErrInvalidInput, MaxAnalyticsDays)
 	}
 	if s == nil || s.reader == nil {
 		return nil, ErrAnalyticsUnavailable
@@ -72,40 +72,44 @@ func (s *ClickHouseQueryService) PulsesOverTime(ctx context.Context, days int) (
 	return points, nil
 }
 
-// IndicatorTypes returns active indicator counts grouped by indicator type.
-func (s *ClickHouseQueryService) IndicatorTypes(ctx context.Context, limit int) ([]models.CategoryCount, error) {
-	return s.queryBreakdown(ctx, limit, MaxAnalyticsTypeLimit, func(qCtx context.Context, l int) ([]models.CategoryCount, error) {
-		return s.reader.IndicatorTypes(qCtx, l)
+// IndicatorTypes returns active indicator counts grouped by indicator type within the selected window.
+func (s *ClickHouseQueryService) IndicatorTypes(ctx context.Context, days, limit int) ([]models.CategoryCount, error) {
+	return s.queryBreakdown(ctx, days, limit, MaxAnalyticsTypeLimit, func(qCtx context.Context, d, l int) ([]models.CategoryCount, error) {
+		return s.reader.IndicatorTypes(qCtx, d, l)
 	})
 }
 
-// TopMalwareFamilies returns top malware families by deduplicated pulse count.
-func (s *ClickHouseQueryService) TopMalwareFamilies(ctx context.Context, limit int) ([]models.CategoryCount, error) {
-	return s.queryBreakdown(ctx, limit, MaxAnalyticsTopLimit, func(qCtx context.Context, l int) ([]models.CategoryCount, error) {
-		return s.reader.TopMalwareFamilies(qCtx, l)
+// TopMalwareFamilies returns top malware families by deduplicated pulse count within the selected window.
+func (s *ClickHouseQueryService) TopMalwareFamilies(ctx context.Context, days, limit int) ([]models.CategoryCount, error) {
+	return s.queryBreakdown(ctx, days, limit, MaxAnalyticsTopLimit, func(qCtx context.Context, d, l int) ([]models.CategoryCount, error) {
+		return s.reader.TopMalwareFamilies(qCtx, d, l)
 	})
 }
 
-// TopCountries returns top targeted countries by deduplicated pulse count.
-func (s *ClickHouseQueryService) TopCountries(ctx context.Context, limit int) ([]models.CategoryCount, error) {
-	return s.queryBreakdown(ctx, limit, MaxAnalyticsTopLimit, func(qCtx context.Context, l int) ([]models.CategoryCount, error) {
-		return s.reader.TopCountries(qCtx, l)
+// TopCountries returns top targeted countries by deduplicated pulse count within the selected window.
+func (s *ClickHouseQueryService) TopCountries(ctx context.Context, days, limit int) ([]models.CategoryCount, error) {
+	return s.queryBreakdown(ctx, days, limit, MaxAnalyticsTopLimit, func(qCtx context.Context, d, l int) ([]models.CategoryCount, error) {
+		return s.reader.TopCountries(qCtx, d, l)
 	})
 }
 
-// TopIndustries returns top targeted industries by deduplicated pulse count.
-func (s *ClickHouseQueryService) TopIndustries(ctx context.Context, limit int) ([]models.CategoryCount, error) {
-	return s.queryBreakdown(ctx, limit, MaxAnalyticsTopLimit, func(qCtx context.Context, l int) ([]models.CategoryCount, error) {
-		return s.reader.TopIndustries(qCtx, l)
+// TopIndustries returns top targeted industries by deduplicated pulse count within the selected window.
+func (s *ClickHouseQueryService) TopIndustries(ctx context.Context, days, limit int) ([]models.CategoryCount, error) {
+	return s.queryBreakdown(ctx, days, limit, MaxAnalyticsTopLimit, func(qCtx context.Context, d, l int) ([]models.CategoryCount, error) {
+		return s.reader.TopIndustries(qCtx, d, l)
 	})
 }
 
 func (s *ClickHouseQueryService) queryBreakdown(
 	ctx context.Context,
+	days int,
 	limit int,
 	maxLimit int,
-	fn func(context.Context, int) ([]models.CategoryCount, error),
+	fn func(context.Context, int, int) ([]models.CategoryCount, error),
 ) ([]models.CategoryCount, error) {
+	if days < 0 || days > MaxAnalyticsDays {
+		return nil, fmt.Errorf("%w: days must be 0 (all time) or between 1 and %d", ErrInvalidInput, MaxAnalyticsDays)
+	}
 	if limit < 1 || limit > maxLimit {
 		return nil, fmt.Errorf("%w: limit must be between 1 and %d", ErrInvalidInput, maxLimit)
 	}
@@ -116,7 +120,7 @@ func (s *ClickHouseQueryService) queryBreakdown(
 	qCtx, cancel := s.withQueryTimeout(ctx)
 	defer cancel()
 
-	rows, err := fn(qCtx, limit)
+	rows, err := fn(qCtx, days, limit)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAnalyticsUnavailable, err)
 	}

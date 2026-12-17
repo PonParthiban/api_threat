@@ -35,10 +35,10 @@ type AnalyticsWriter interface {
 type AnalyticsReader interface {
 	Ping(ctx context.Context) error
 	PulsesOverTime(ctx context.Context, days int) ([]models.TimelinePoint, error)
-	IndicatorTypes(ctx context.Context, limit int) ([]models.CategoryCount, error)
-	TopMalwareFamilies(ctx context.Context, limit int) ([]models.CategoryCount, error)
-	TopCountries(ctx context.Context, limit int) ([]models.CategoryCount, error)
-	TopIndustries(ctx context.Context, limit int) ([]models.CategoryCount, error)
+	IndicatorTypes(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
+	TopMalwareFamilies(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
+	TopCountries(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
+	TopIndustries(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
 }
 
 // Store implements both AnalyticsWriter and AnalyticsReader backed by native ClickHouse TCP.
@@ -343,7 +343,8 @@ func (s *Store) SaveBackfillState(ctx context.Context, state models.AnalyticsBac
 	return nil
 }
 
-// PulsesOverTime returns daily pulse counts over the trailing N days, deduplicated by pulse_id.
+// PulsesOverTime returns deduplicated pulse counts over the trailing N days (or all time when days <= 0).
+// Short ranges (<= 90d) bucket by day; longer or all-time ranges bucket by month.
 func (s *Store) PulsesOverTime(ctx context.Context, days int) ([]models.TimelinePoint, error) {
 	if s == nil || s.conn == nil {
 		return nil, errors.New("ClickHouse store is not initialized")
@@ -351,27 +352,34 @@ func (s *Store) PulsesOverTime(ctx context.Context, days int) ([]models.Timeline
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if days <= 0 {
-		days = 30
+
+	bucketExpr := "formatDateTime(toStartOfMonth(activity_at), '%Y-%m', 'UTC')"
+	if days > 0 && days <= 90 {
+		bucketExpr = "formatDateTime(toStartOfDay(activity_at), '%Y-%m-%d', 'UTC')"
 	}
 
-	rows, err := s.conn.Query(
-		ctx,
-		`SELECT
-			formatDateTime(toStartOfDay(activity_at), '%Y-%m-%d', 'UTC') AS bucket_date,
-			toInt64(count()) AS pulse_count
-		FROM (
-			SELECT
-				pulse_id,
-				argMax(activity_at, version) AS activity_at
-			FROM analytics_pulses
-			GROUP BY pulse_id
-		)
-		WHERE activity_at >= now64(3, 'UTC') - toIntervalDay(@days)
-		GROUP BY bucket_date
-		ORDER BY bucket_date ASC`,
-		ch.Named("days", days),
+	windowFilter := ""
+	var queryArgs []any
+	if days > 0 {
+		windowFilter = "WHERE activity_at >= now64(3, 'UTC') - toIntervalDay(toInt32(@days))"
+		queryArgs = append(queryArgs, ch.Named("days", days))
+	}
+
+	query := fmt.Sprintf(`SELECT
+		%s AS bucket_date,
+		toInt64(count()) AS pulse_count
+	FROM (
+		SELECT
+			pulse_id,
+			argMax(activity_at, version) AS activity_at
+		FROM analytics_pulses
+		GROUP BY pulse_id
 	)
+	%s
+	GROUP BY bucket_date
+	ORDER BY bucket_date ASC`, bucketExpr, windowFilter)
+
+	rows, err := s.conn.Query(ctx, query, queryArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("query pulses over time: %w", err)
 	}
@@ -391,8 +399,9 @@ func (s *Store) PulsesOverTime(ctx context.Context, days int) ([]models.Timeline
 	return points, nil
 }
 
-// IndicatorTypes returns counts of active (non-soft-deleted), deduplicated indicators grouped by type.
-func (s *Store) IndicatorTypes(ctx context.Context, limit int) ([]models.CategoryCount, error) {
+// IndicatorTypes returns counts of active (non-soft-deleted), deduplicated indicators grouped by type
+// within the requested pulse window (days <= 0 means all time).
+func (s *Store) IndicatorTypes(ctx context.Context, days, limit int) ([]models.CategoryCount, error) {
 	if s == nil || s.conn == nil {
 		return nil, errors.New("ClickHouse store is not initialized")
 	}
@@ -403,26 +412,43 @@ func (s *Store) IndicatorTypes(ctx context.Context, limit int) ([]models.Categor
 		limit = 20
 	}
 
-	rows, err := s.conn.Query(
-		ctx,
-		`SELECT
-			type,
-			toInt64(count()) AS cnt
-		FROM (
-			SELECT
-				pulse_id,
-				indicator_id,
-				argMax(type, version) AS type,
-				argMax(is_deleted, version) AS is_deleted
-			FROM pulse_indicators
-			GROUP BY pulse_id, indicator_id
-		)
-		WHERE is_deleted = 0 AND trimBoth(type) != ''
-		GROUP BY type
-		ORDER BY cnt DESC, type ASC
-		LIMIT @limit`,
-		ch.Named("limit", limit),
+	windowJoin := ""
+	queryArgs := []any{ch.Named("limit", limit)}
+	if days > 0 {
+		windowJoin = `AND pulse_id IN (
+			SELECT pulse_id
+			FROM (
+				SELECT
+					pulse_id,
+					argMax(activity_at, version) AS activity_at
+				FROM analytics_pulses
+				GROUP BY pulse_id
+			)
+			WHERE activity_at >= now64(3, 'UTC') - toIntervalDay(toInt32(@days))
+		)`
+		queryArgs = append(queryArgs, ch.Named("days", days))
+	}
+
+	query := fmt.Sprintf(`SELECT
+		type,
+		toInt64(count()) AS cnt
+	FROM (
+		SELECT
+			pulse_id,
+			indicator_id,
+			argMax(type, version) AS type,
+			argMax(is_deleted, version) AS is_deleted
+		FROM pulse_indicators
+		GROUP BY pulse_id, indicator_id
 	)
+	WHERE is_deleted = 0
+		AND trimBoth(type) != ''
+		%s
+	GROUP BY type
+	ORDER BY cnt DESC, type ASC
+	LIMIT @limit`, windowJoin)
+
+	rows, err := s.conn.Query(ctx, query, queryArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("query indicator types: %w", err)
 	}
@@ -431,19 +457,20 @@ func (s *Store) IndicatorTypes(ctx context.Context, limit int) ([]models.Categor
 	return scanCategoryCounts(rows, "indicator types")
 }
 
-// TopMalwareFamilies returns top malware families ranked by deduplicated pulse count.
-func (s *Store) TopMalwareFamilies(ctx context.Context, limit int) ([]models.CategoryCount, error) {
-	return s.topArrayCategory(ctx, "malware_families", limit)
+// TopMalwareFamilies returns top malware families ranked by deduplicated pulse count,
+// merging ATT&CK software ID suffixes (e.g. " - S0154") and counting each pulse once.
+func (s *Store) TopMalwareFamilies(ctx context.Context, days, limit int) ([]models.CategoryCount, error) {
+	return s.topArrayCategory(ctx, "malware_families", days, limit, true)
 }
 
 // TopCountries returns top targeted countries (case-normalized) ranked by deduplicated pulse count.
-func (s *Store) TopCountries(ctx context.Context, limit int) ([]models.CategoryCount, error) {
-	return s.topArrayCategory(ctx, "targeted_countries", limit)
+func (s *Store) TopCountries(ctx context.Context, days, limit int) ([]models.CategoryCount, error) {
+	return s.topArrayCategory(ctx, "targeted_countries", days, limit, false)
 }
 
 // TopIndustries returns top targeted industries (case-normalized) ranked by deduplicated pulse count.
-func (s *Store) TopIndustries(ctx context.Context, limit int) ([]models.CategoryCount, error) {
-	return s.topArrayCategory(ctx, "industries", limit)
+func (s *Store) TopIndustries(ctx context.Context, days, limit int) ([]models.CategoryCount, error) {
+	return s.topArrayCategory(ctx, "industries", days, limit, false)
 }
 
 var allowedArrayColumns = map[string]struct{}{
@@ -452,7 +479,7 @@ var allowedArrayColumns = map[string]struct{}{
 	"industries":         {},
 }
 
-func (s *Store) topArrayCategory(ctx context.Context, col string, limit int) ([]models.CategoryCount, error) {
+func (s *Store) topArrayCategory(ctx context.Context, col string, days, limit int, stripAttackSuffix bool) ([]models.CategoryCount, error) {
 	if s == nil || s.conn == nil {
 		return nil, errors.New("ClickHouse store is not initialized")
 	}
@@ -466,29 +493,43 @@ func (s *Store) topArrayCategory(ctx context.Context, col string, limit int) ([]
 		limit = 10
 	}
 
+	windowFilter := ""
+	queryArgs := []any{ch.Named("limit", limit)}
+	if days > 0 {
+		windowFilter = "AND activity_at >= now64(3, 'UTC') - toIntervalDay(toInt32(@days))"
+		queryArgs = append(queryArgs, ch.Named("days", days))
+	}
+
+	labelExpr := "trimBoth(item)"
+	if stripAttackSuffix {
+		labelExpr = "trimBoth(replaceRegexpOne(trimBoth(item), '(?i)[[:space:]]+-[[:space:]]+S[0-9]+$', ''))"
+	}
+
 	query := fmt.Sprintf(`SELECT
 		min(label) AS name,
 		toInt64(countDistinct(pulse_id)) AS cnt
 	FROM (
 		SELECT
 			pulse_id,
-			trimBoth(item) AS label,
-			lowerUTF8(trimBoth(item)) AS key
+			%s AS label,
+			lowerUTF8(label) AS key
 		FROM (
 			SELECT
 				pulse_id,
-				argMax(%s, version) AS items
+				argMax(%s, version) AS items,
+				argMax(activity_at, version) AS activity_at
 			FROM analytics_pulses
 			GROUP BY pulse_id
 		)
 		ARRAY JOIN items AS item
-		WHERE trimBoth(item) != ''
+		WHERE label != ''
+			%s
 	)
 	GROUP BY key
 	ORDER BY cnt DESC, name ASC
-	LIMIT @limit`, col)
+	LIMIT @limit`, labelExpr, col, windowFilter)
 
-	rows, err := s.conn.Query(ctx, query, ch.Named("limit", limit))
+	rows, err := s.conn.Query(ctx, query, queryArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("query top %s: %w", col, err)
 	}

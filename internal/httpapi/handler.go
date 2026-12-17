@@ -72,17 +72,17 @@ func newRouter(svc services.QueryService, analytics services.AnalyticsQueryServi
 	mux.HandleFunc("GET /api/v1/pulses/{id}/indicators", h.handleListPulseIndicators)
 	mux.HandleFunc("GET /api/v1/indicators", h.handleLookupIndicator)
 	mux.HandleFunc("GET /api/v1/analytics/pulses-over-time", h.handleAnalyticsPulsesOverTime)
-	mux.HandleFunc("GET /api/v1/analytics/indicator-types", h.handleAnalyticsBreakdown(services.DefaultAnalyticsTypeLimit, services.MaxAnalyticsTypeLimit, func(a services.AnalyticsQueryService, r *http.Request, limit int) ([]models.CategoryCount, error) {
-		return a.IndicatorTypes(r.Context(), limit)
+	mux.HandleFunc("GET /api/v1/analytics/indicator-types", h.handleAnalyticsBreakdown(services.DefaultAnalyticsTypeLimit, services.MaxAnalyticsTypeLimit, func(a services.AnalyticsQueryService, r *http.Request, days, limit int) ([]models.CategoryCount, error) {
+		return a.IndicatorTypes(r.Context(), days, limit)
 	}))
-	mux.HandleFunc("GET /api/v1/analytics/malware-families", h.handleAnalyticsBreakdown(services.DefaultAnalyticsTopLimit, services.MaxAnalyticsTopLimit, func(a services.AnalyticsQueryService, r *http.Request, limit int) ([]models.CategoryCount, error) {
-		return a.TopMalwareFamilies(r.Context(), limit)
+	mux.HandleFunc("GET /api/v1/analytics/malware-families", h.handleAnalyticsBreakdown(services.DefaultAnalyticsTopLimit, services.MaxAnalyticsTopLimit, func(a services.AnalyticsQueryService, r *http.Request, days, limit int) ([]models.CategoryCount, error) {
+		return a.TopMalwareFamilies(r.Context(), days, limit)
 	}))
-	mux.HandleFunc("GET /api/v1/analytics/countries", h.handleAnalyticsBreakdown(services.DefaultAnalyticsTopLimit, services.MaxAnalyticsTopLimit, func(a services.AnalyticsQueryService, r *http.Request, limit int) ([]models.CategoryCount, error) {
-		return a.TopCountries(r.Context(), limit)
+	mux.HandleFunc("GET /api/v1/analytics/countries", h.handleAnalyticsBreakdown(services.DefaultAnalyticsTopLimit, services.MaxAnalyticsTopLimit, func(a services.AnalyticsQueryService, r *http.Request, days, limit int) ([]models.CategoryCount, error) {
+		return a.TopCountries(r.Context(), days, limit)
 	}))
-	mux.HandleFunc("GET /api/v1/analytics/industries", h.handleAnalyticsBreakdown(services.DefaultAnalyticsTopLimit, services.MaxAnalyticsTopLimit, func(a services.AnalyticsQueryService, r *http.Request, limit int) ([]models.CategoryCount, error) {
-		return a.TopIndustries(r.Context(), limit)
+	mux.HandleFunc("GET /api/v1/analytics/industries", h.handleAnalyticsBreakdown(services.DefaultAnalyticsTopLimit, services.MaxAnalyticsTopLimit, func(a services.AnalyticsQueryService, r *http.Request, days, limit int) ([]models.CategoryCount, error) {
+		return a.TopIndustries(r.Context(), days, limit)
 	}))
 	mux.HandleFunc("GET /api/", h.handleNotFound)
 
@@ -284,7 +284,12 @@ func (h *Handler) writeServiceError(w http.ResponseWriter, err error) {
 }
 
 func (h *Handler) handleAnalyticsPulsesOverTime(w http.ResponseWriter, r *http.Request) {
-	days, err := parseBoundedIntQueryParam(r.URL.Query(), "days", services.DefaultAnalyticsDays, 1, services.MaxAnalyticsDays)
+	q := r.URL.Query()
+	if err := rejectUnknownQueryParams(q, "days"); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	days, err := parseIntQueryParam(q, "days", services.DefaultAnalyticsDays, 0, services.MaxAnalyticsDays)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
@@ -299,22 +304,40 @@ func (h *Handler) handleAnalyticsPulsesOverTime(w http.ResponseWriter, r *http.R
 		h.writeServiceError(w, err)
 		return
 	}
+
+	granularity := "day"
+	if days == 0 || days > 90 {
+		granularity = "month"
+	}
+
 	writeJSON(w, http.StatusOK, struct {
-		Results []models.TimelinePoint `json:"results"`
-		Days    int                    `json:"days"`
+		Results     []models.TimelinePoint `json:"results"`
+		Days        int                    `json:"days"`
+		Granularity string                 `json:"granularity"`
 	}{
-		Results: results,
-		Days:    days,
+		Results:     results,
+		Days:        days,
+		Granularity: granularity,
 	})
 }
 
 func (h *Handler) handleAnalyticsBreakdown(
 	defaultLimit int,
 	maxLimit int,
-	queryFn func(services.AnalyticsQueryService, *http.Request, int) ([]models.CategoryCount, error),
+	queryFn func(services.AnalyticsQueryService, *http.Request, int, int) ([]models.CategoryCount, error),
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		limit, err := parseBoundedIntQueryParam(r.URL.Query(), "limit", defaultLimit, 1, maxLimit)
+		q := r.URL.Query()
+		if err := rejectUnknownQueryParams(q, "limit", "days"); err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		limit, err := parseIntQueryParam(q, "limit", defaultLimit, 1, maxLimit)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		days, err := parseIntQueryParam(q, "days", 0, 0, services.MaxAnalyticsDays)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 			return
@@ -324,7 +347,7 @@ func (h *Handler) handleAnalyticsBreakdown(
 			return
 		}
 
-		results, err := queryFn(h.analytics, r, limit)
+		results, err := queryFn(h.analytics, r, days, limit)
 		if err != nil {
 			h.writeServiceError(w, err)
 			return
@@ -332,19 +355,29 @@ func (h *Handler) handleAnalyticsBreakdown(
 		writeJSON(w, http.StatusOK, struct {
 			Results []models.CategoryCount `json:"results"`
 			Limit   int                    `json:"limit"`
+			Days    int                    `json:"days"`
 		}{
 			Results: results,
 			Limit:   limit,
+			Days:    days,
 		})
 	}
 }
 
-func parseBoundedIntQueryParam(q url.Values, key string, fallback, minVal, maxVal int) (int, error) {
+func rejectUnknownQueryParams(q url.Values, allowedKeys ...string) error {
+	allowed := make(map[string]struct{}, len(allowedKeys))
+	for _, k := range allowedKeys {
+		allowed[k] = struct{}{}
+	}
 	for k := range q {
-		if k != key {
-			return 0, fmt.Errorf("unknown query parameter %q", k)
+		if _, ok := allowed[k]; !ok {
+			return fmt.Errorf("unknown query parameter %q", k)
 		}
 	}
+	return nil
+}
+
+func parseIntQueryParam(q url.Values, key string, fallback, minVal, maxVal int) (int, error) {
 	vals, exists := q[key]
 	if !exists {
 		return fallback, nil

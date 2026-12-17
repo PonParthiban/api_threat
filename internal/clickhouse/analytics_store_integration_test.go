@@ -204,7 +204,7 @@ func TestIntegration_ClickHouseDeduplicationSoftDeleteRestoreAndMetadata(t *test
 		t.Fatalf("insert stale pulse row failed: %v", err)
 	}
 
-	types1, err := querySvc.IndicatorTypes(ctx, 10)
+	types1, err := querySvc.IndicatorTypes(ctx, 0, 10)
 	if err != nil {
 		t.Fatalf("IndicatorTypes failed: %v", err)
 	}
@@ -228,7 +228,7 @@ func TestIntegration_ClickHouseDeduplicationSoftDeleteRestoreAndMetadata(t *test
 		t.Fatalf("ingest soft-deleted p1 failed: %v", err)
 	}
 
-	types2, err := querySvc.IndicatorTypes(ctx, 10)
+	types2, err := querySvc.IndicatorTypes(ctx, 0, 10)
 	if err != nil {
 		t.Fatalf("IndicatorTypes after soft-delete failed: %v", err)
 	}
@@ -254,7 +254,7 @@ func TestIntegration_ClickHouseDeduplicationSoftDeleteRestoreAndMetadata(t *test
 		t.Fatalf("ingest restored p1 failed: %v", err)
 	}
 
-	types3, err := querySvc.IndicatorTypes(ctx, 10)
+	types3, err := querySvc.IndicatorTypes(ctx, 0, 10)
 	if err != nil {
 		t.Fatalf("IndicatorTypes after restore failed: %v", err)
 	}
@@ -280,7 +280,7 @@ func TestIntegration_ClickHouseDeduplicationSoftDeleteRestoreAndMetadata(t *test
 		t.Fatalf("ingest p2 metadata update failed: %v", err)
 	}
 
-	malware, err := querySvc.TopMalwareFamilies(ctx, 10)
+	malware, err := querySvc.TopMalwareFamilies(ctx, 0, 10)
 	if err != nil {
 		t.Fatalf("TopMalwareFamilies failed: %v", err)
 	}
@@ -288,7 +288,7 @@ func TestIntegration_ClickHouseDeduplicationSoftDeleteRestoreAndMetadata(t *test
 		t.Fatalf("expected NewRAT=1 (OldRAT/StaleMalware gone), got %+v", malware)
 	}
 
-	countries, err := querySvc.TopCountries(ctx, 10)
+	countries, err := querySvc.TopCountries(ctx, 0, 10)
 	if err != nil {
 		t.Fatalf("TopCountries failed: %v", err)
 	}
@@ -296,7 +296,7 @@ func TestIntegration_ClickHouseDeduplicationSoftDeleteRestoreAndMetadata(t *test
 		t.Fatalf("expected case-normalized Germany=1, got %+v", countries)
 	}
 
-	industries, err := querySvc.TopIndustries(ctx, 10)
+	industries, err := querySvc.TopIndustries(ctx, 0, 10)
 	if err != nil {
 		t.Fatalf("TopIndustries failed: %v", err)
 	}
@@ -378,11 +378,167 @@ func TestIntegration_ClickHouseResumableBackfillAndRetry(t *testing.T) {
 	}
 
 	querySvc := services.NewClickHouseQueryService(chStore, 5*time.Second)
-	types, err := querySvc.IndicatorTypes(ctx, 10)
+	types, err := querySvc.IndicatorTypes(ctx, 0, 10)
 	if err != nil {
 		t.Fatalf("IndicatorTypes after backfill failed: %v", err)
 	}
 	if len(types) != 1 || types[0].Name != "domain" || types[0].Count != 2 {
 		t.Fatalf("expected domain=2 from resumed portion [%s,%s], got %+v", ids[1], ids[2], types)
+	}
+}
+
+func TestIntegration_ClickHouseWindowFilteringAllTimeAndMalwareSuffixMerge(t *testing.T) {
+	pgPool, chStore, pulseRepo, pgSource := openTestAnalyticsEnv(t)
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	pRecentID := "win-recent-" + suffix
+	pMidID := "win-mid-" + suffix
+	pOldID := "win-old-" + suffix
+	registerPGPulseCleanup(t, pgPool, pRecentID, pMidID, pOldID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	now := time.Now().UTC()
+	recentTS := now.Add(-48 * time.Hour).Format(time.RFC3339)     // inside 7d
+	midTS := now.Add(-15 * 24 * time.Hour).Format(time.RFC3339)   // inside 30d, outside 7d
+	oldTS := now.Add(-400 * 24 * time.Hour).Format(time.RFC3339)  // outside 90d/365d, inside All time (0)
+
+	// Recent pulse has BOTH "Cobalt Strike" and "Cobalt Strike - S0154" -> must merge and count pulse ONCE!
+	if _, err := pulseRepo.SavePulseWithResult(ctx, models.Pulse{
+		ID:                pRecentID,
+		Name:              "Recent Cobalt Pulse",
+		TLP:               "white",
+		Created:           recentTS,
+		Modified:          recentTS,
+		TargetedCountries: []string{"India"},
+		Industries:        []string{"Technology"},
+		MalwareFamilies:   []string{"Cobalt Strike", "Cobalt Strike - S0154"},
+		Indicators: []models.Indicator{
+			{ID: 1, Indicator: "192.0.2.10", Type: "IPv4", IsActive: 1, Created: recentTS},
+		},
+	}); err != nil {
+		t.Fatalf("save recent pulse: %v", err)
+	}
+
+	// Mid pulse (15d ago) has "TrickBot - S0266".
+	if _, err := pulseRepo.SavePulseWithResult(ctx, models.Pulse{
+		ID:                pMidID,
+		Name:              "Mid TrickBot Pulse",
+		TLP:               "green",
+		Created:           midTS,
+		Modified:          midTS,
+		TargetedCountries: []string{"Germany"},
+		Industries:        []string{"Finance"},
+		MalwareFamilies:   []string{"TrickBot - S0266"},
+		Indicators: []models.Indicator{
+			{ID: 2, Indicator: "mid.invalid", Type: "domain", IsActive: 1, Created: midTS},
+		},
+	}); err != nil {
+		t.Fatalf("save mid pulse: %v", err)
+	}
+
+	// Old pulse (400d ago) has lowercase "trickbot" -> merges with "TrickBot - S0266" in All time (count=2).
+	if _, err := pulseRepo.SavePulseWithResult(ctx, models.Pulse{
+		ID:                pOldID,
+		Name:              "Historical Trickbot Pulse",
+		TLP:               "amber",
+		Created:           oldTS,
+		Modified:          oldTS,
+		TargetedCountries: []string{"Japan"},
+		Industries:        []string{"Energy"},
+		MalwareFamilies:   []string{"trickbot"},
+		Indicators: []models.Indicator{
+			{ID: 3, Indicator: "https://old.invalid/x", Type: "URL", IsActive: 1, Created: oldTS},
+		},
+	}); err != nil {
+		t.Fatalf("save old pulse: %v", err)
+	}
+
+	ingestSvc := services.NewAnalyticsIngestService(pgSource, chStore, services.AnalyticsIngestOptions{
+		BatchSize:    10,
+		WriteTimeout: 10 * time.Second,
+	})
+	if _, _, err := ingestSvc.IngestPulseIDs(ctx, []string{pRecentID, pMidID, pOldID}); err != nil {
+		t.Fatalf("IngestPulseIDs failed: %v", err)
+	}
+
+	querySvc := services.NewClickHouseQueryService(chStore, 5*time.Second)
+
+	// 1. 7d window -> only recent pulse (Cobalt Strike = 1, NOT 2; IPv4 only; India only; Technology only).
+	tl7, err := querySvc.PulsesOverTime(ctx, 7)
+	if err != nil {
+		t.Fatalf("PulsesOverTime(7) failed: %v", err)
+	}
+	var sum7 int64
+	for _, pt := range tl7 {
+		sum7 += pt.Count
+	}
+	if sum7 != 1 {
+		t.Fatalf("expected 1 pulse in 7d window, got %d (%+v)", sum7, tl7)
+	}
+
+	mal7, err := querySvc.TopMalwareFamilies(ctx, 7, 10)
+	if err != nil {
+		t.Fatalf("TopMalwareFamilies(7) failed: %v", err)
+	}
+	if len(mal7) != 1 || mal7[0].Name != "Cobalt Strike" || mal7[0].Count != 1 {
+		t.Fatalf("expected merged Cobalt Strike=1 in 7d window, got %+v", mal7)
+	}
+
+	ind7, err := querySvc.IndicatorTypes(ctx, 7, 10)
+	if err != nil || len(ind7) != 1 || ind7[0].Name != "IPv4" {
+		t.Fatalf("expected only IPv4 in 7d window, got %+v (err=%v)", ind7, err)
+	}
+	cntry7, err := querySvc.TopCountries(ctx, 7, 10)
+	if err != nil || len(cntry7) != 1 || cntry7[0].Name != "India" {
+		t.Fatalf("expected only India in 7d window, got %+v (err=%v)", cntry7, err)
+	}
+	sect7, err := querySvc.TopIndustries(ctx, 7, 10)
+	if err != nil || len(sect7) != 1 || sect7[0].Name != "Technology" {
+		t.Fatalf("expected only Technology in 7d window, got %+v (err=%v)", sect7, err)
+	}
+
+	// 2. 30d window -> recent + mid (2 pulses, excludes 400d old pulse).
+	ind30, err := querySvc.IndicatorTypes(ctx, 30, 10)
+	if err != nil || len(ind30) != 2 {
+		t.Fatalf("expected 2 indicator types in 30d window, got %+v (err=%v)", ind30, err)
+	}
+	mal30, err := querySvc.TopMalwareFamilies(ctx, 30, 10)
+	if err != nil || len(mal30) != 2 {
+		t.Fatalf("expected Cobalt Strike + TrickBot in 30d window, got %+v (err=%v)", mal30, err)
+	}
+
+	// 3. All time (days=0) -> all 3 pulses, monthly bucket format YYYY-MM, TrickBot merged=2 & Cobalt Strike merged=1.
+	tlAll, err := querySvc.PulsesOverTime(ctx, 0)
+	if err != nil {
+		t.Fatalf("PulsesOverTime(0) failed: %v", err)
+	}
+	var sumAll int64
+	for _, pt := range tlAll {
+		sumAll += pt.Count
+		if len(pt.Date) != 7 {
+			t.Fatalf("expected YYYY-MM monthly bucket for All time, got %q", pt.Date)
+		}
+	}
+	if sumAll != 3 {
+		t.Fatalf("expected 3 pulses in All time, got %d (%+v)", sumAll, tlAll)
+	}
+
+	malAll, err := querySvc.TopMalwareFamilies(ctx, 0, 10)
+	if err != nil {
+		t.Fatalf("TopMalwareFamilies(0) failed: %v", err)
+	}
+	countsByName := make(map[string]int64, len(malAll))
+	for _, m := range malAll {
+		countsByName[m.Name] = m.Count
+	}
+	if countsByName["TrickBot"] != 2 || countsByName["Cobalt Strike"] != 1 || len(malAll) != 2 {
+		t.Fatalf("expected TrickBot=2 and Cobalt Strike=1 merged across all time, got %+v", malAll)
+	}
+
+	indAll, err := querySvc.IndicatorTypes(ctx, 0, 10)
+	if err != nil || len(indAll) != 3 {
+		t.Fatalf("expected 3 indicator types in All time, got %+v (err=%v)", indAll, err)
 	}
 }

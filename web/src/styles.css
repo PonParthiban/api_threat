@@ -17,32 +17,32 @@
   --border-strong: #3c4a42;
 
   --text-primary: #e0e3df;
-  --text-secondary: #bbc0bd;
-  --text-muted: #86948a;
+  --text-secondary: #cdd5d0;
+  --text-muted: #9fb0a5;
 
   --accent-primary: #4edea3;
   --accent-primary-strong: #10b981;
   --on-accent-primary: #003824;
 
-  --sev-red: #ef4444;
+  --sev-red: #f87171;
   --sev-red-bg: rgba(239, 68, 68, 0.14);
-  --sev-red-border: rgba(239, 68, 68, 0.38);
+  --sev-red-border: rgba(248, 113, 113, 0.42);
 
-  --sev-orange: #f97316;
+  --sev-orange: #fb923c;
   --sev-orange-bg: rgba(249, 115, 22, 0.15);
-  --sev-orange-border: rgba(249, 115, 22, 0.38);
+  --sev-orange-border: rgba(251, 146, 60, 0.42);
 
-  --sev-yellow: #eab308;
+  --sev-yellow: #facc15;
   --sev-yellow-bg: rgba(234, 179, 8, 0.14);
-  --sev-yellow-border: rgba(234, 179, 8, 0.38);
+  --sev-yellow-border: rgba(250, 204, 21, 0.42);
 
-  --sev-sky: #38bdf8;
+  --sev-sky: #7dd3fc;
   --sev-sky-bg: rgba(56, 189, 248, 0.14);
-  --sev-sky-border: rgba(56, 189, 248, 0.38);
+  --sev-sky-border: rgba(125, 211, 252, 0.42);
 
-  --sev-green: #10b981;
+  --sev-green: #34d399;
   --sev-green-bg: rgba(16, 185, 129, 0.14);
-  --sev-green-border: rgba(16, 185, 129, 0.38);
+  --sev-green-border: rgba(52, 211, 153, 0.42);
 
   --chart-1: #4edea3;
   --chart-2: #38bdf8;
@@ -68,30 +68,30 @@
   --border-strong: #bbcabf;
 
   --text-primary: #181c1a;
-  --text-secondary: #3c4a42;
-  --text-muted: #5d6c63;
+  --text-secondary: #27332c;
+  --text-muted: #435149;
 
   --accent-primary: #006c49;
   --accent-primary-strong: #00573a;
   --on-accent-primary: #ffffff;
 
-  --sev-red: #ba1a1a;
+  --sev-red: #991b1b;
   --sev-red-bg: #fee2e2;
   --sev-red-border: #fca5a5;
 
-  --sev-orange: #c2410c;
+  --sev-orange: #9a3412;
   --sev-orange-bg: #ffedd5;
   --sev-orange-border: #fdba74;
 
-  --sev-yellow: #a16207;
+  --sev-yellow: #854d0e;
   --sev-yellow-bg: #fef9c3;
   --sev-yellow-border: #fde047;
 
-  --sev-sky: #0369a1;
+  --sev-sky: #075985;
   --sev-sky-bg: #e0f2fe;
   --sev-sky-border: #7dd3fc;
 
-  --sev-green: #047857;
+  --sev-green: #065f46;
   --sev-green-bg: #d1fae5;
   --sev-green-border: #6ee7b7;
 
@@ -1167,7 +1167,7 @@ body {
 
 .ts-analytics-bars-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
   gap: 14px;
 }
 
@@ -1190,17 +1190,21 @@ body {
   color: var(--text-muted);
 }
 
-.ts-timeline-scroll {
-  overflow-x: auto;
-  padding-bottom: 4px;
+.ts-timeline-frame {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  overflow: hidden;
 }
 
 .ts-timeline-bars {
   display: flex;
   align-items: flex-end;
-  gap: 8px;
-  min-height: 196px;
-  padding: 18px 8px 4px;
+  gap: clamp(2px, 0.4vw, 6px);
+  width: 100%;
+  height: 176px;
+  padding: 16px 8px 6px;
   border-radius: 6px;
   background-color: var(--surface-lowest);
   border: 1px solid var(--border-subtle);
@@ -1210,32 +1214,49 @@ body {
     var(--border-subtle) 25%,
     transparent 25.5%
   );
-  background-size: 100% 60px;
+  background-size: 100% 54px;
 }
 
 .ts-timeline-col {
-  flex: 1 0 34px;
-  max-width: 58px;
+  flex: 1 1 0;
+  min-width: 2px;
+  height: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 5px;
+  justify-content: flex-end;
+  gap: 4px;
   cursor: pointer;
 }
 
 .ts-timeline-count {
   font-size: 11px;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .ts-timeline-bar-wrap {
   width: 100%;
-  height: 120px;
+  flex: 1;
+  min-height: 0;
   display: flex;
   align-items: flex-end;
-  border-radius: 4px;
+  border-radius: 3px;
   background-color: var(--surface-base);
   overflow: hidden;
+}
+
+.ts-timeline-xaxis {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 4px;
+}
+
+.ts-timeline-date {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .ts-timeline-bar {
@@ -1255,12 +1276,6 @@ body {
 .ts-timeline-col:hover .ts-timeline-count {
   color: var(--accent-primary);
   font-weight: 600;
-}
-
-.ts-timeline-date {
-  font-size: 10.5px;
-  color: var(--text-muted);
-  white-space: nowrap;
 }
 
 /* Donut Chart */

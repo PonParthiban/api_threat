@@ -1,4 +1,10 @@
 import { useState } from "react";
+import {
+  formatBucketShortLabel,
+  formatWindowLabel,
+  formatWindowPhrase,
+  pickAxisTickIndices,
+} from "../analyticsHelpers.js";
 
 const DONUT_PALETTE = [
   "var(--chart-1)",
@@ -9,10 +15,13 @@ const DONUT_PALETTE = [
   "var(--chart-6)",
 ];
 
-export function TimelineBarChart({ days, points }) {
+export function TimelineBarChart({ days, granularity, points }) {
   const [hoveredIdx, setHoveredIdx] = useState(null);
   const maxCount = points.reduce((max, item) => Math.max(max, item.count), 0);
   const hoveredPoint = hoveredIdx !== null ? points[hoveredIdx] : null;
+  const tickIndices = pickAxisTickIndices(points.length, 6);
+  const showInlineCounts = points.length <= 14;
+  const bucketLabel = granularity === "month" ? "Monthly" : "Daily";
 
   return (
     <article className="ts-card ts-analytics-timeline-card">
@@ -20,14 +29,14 @@ export function TimelineBarChart({ days, points }) {
         <div>
           <h2 className="ts-card-title">Pulses Over Time</h2>
           <p className="ts-card-subtitle">
-            Daily collected pulse activity across the last {days} days
+            {bucketLabel} collected pulse activity across {formatWindowPhrase(days)}
           </p>
         </div>
 
         <div className="ts-chart-hover-readout" aria-live="polite">
           {hoveredPoint ? (
             <span className="ts-mono ts-readout-pill">
-              {hoveredPoint.date}: {hoveredPoint.count}{" "}
+              {hoveredPoint.date}: {hoveredPoint.count.toLocaleString()}{" "}
               {hoveredPoint.count === 1 ? "pulse" : "pulses"}
             </span>
           ) : (
@@ -39,10 +48,10 @@ export function TimelineBarChart({ days, points }) {
       {points.length === 0 ? (
         <div className="ts-empty-box">No pulse activity recorded in this time window.</div>
       ) : (
-        <div className="ts-timeline-scroll">
-          <div className="ts-timeline-bars" role="list" aria-label="Daily pulse counts">
+        <div className="ts-timeline-frame">
+          <div className="ts-timeline-bars" role="list" aria-label="Pulse timeline counts">
             {points.map((point, idx) => {
-              const pct = maxCount > 0 ? Math.max(5, Math.round((point.count / maxCount) * 100)) : 0;
+              const pct = maxCount > 0 ? Math.max(4, Math.round((point.count / maxCount) * 100)) : 0;
               const isHovered = hoveredIdx === idx;
               return (
                 <div
@@ -54,16 +63,26 @@ export function TimelineBarChart({ days, points }) {
                   onMouseLeave={() => setHoveredIdx(null)}
                   onFocus={() => setHoveredIdx(idx)}
                   onBlur={() => setHoveredIdx(null)}
+                  title={`${point.date}: ${point.count}`}
                   aria-label={`${point.date}: ${point.count} pulses`}
                 >
-                  <span className="ts-timeline-count ts-mono">{point.count}</span>
+                  {showInlineCounts && (
+                    <span className="ts-timeline-count ts-mono">{point.count}</span>
+                  )}
                   <div className="ts-timeline-bar-wrap" aria-hidden="true">
                     <div className="ts-timeline-bar" style={{ height: `${pct}%` }} />
                   </div>
-                  <span className="ts-timeline-date ts-mono">{point.date.slice(5)}</span>
                 </div>
               );
             })}
+          </div>
+
+          <div className="ts-timeline-xaxis" aria-hidden="true">
+            {tickIndices.map((idx) => (
+              <span key={points[idx].date} className="ts-timeline-date ts-mono">
+                {formatBucketShortLabel(points[idx].date)}
+              </span>
+            ))}
           </div>
         </div>
       )}
@@ -71,7 +90,7 @@ export function TimelineBarChart({ days, points }) {
   );
 }
 
-export function IndicatorTypesDonutCard({ rows }) {
+export function IndicatorTypesDonutCard({ days, rows }) {
   const [hoveredIdx, setHoveredIdx] = useState(null);
   const totalIndicators = rows.reduce((sum, item) => sum + item.count, 0);
   const radius = 56;
@@ -93,14 +112,17 @@ export function IndicatorTypesDonutCard({ rows }) {
     return slice;
   });
 
-  const activeSlice = hoveredIdx !== null ? slices[hoveredIdx] : null;
+  const activeSlice = hoveredIdx !== null && hoveredIdx < slices.length ? slices[hoveredIdx] : null;
+  const activeRow = hoveredIdx !== null ? rows[hoveredIdx] : null;
 
   return (
     <article className="ts-card ts-analytics-donut-card">
       <header className="ts-card-header">
         <div>
-          <h2 className="ts-card-title">Indicator Mix</h2>
-          <p className="ts-card-subtitle">Active indicators grouped by type</p>
+          <h2 className="ts-card-title">Indicator Types</h2>
+          <p className="ts-card-subtitle">
+            Active IOC breakdown ({formatWindowLabel(days)})
+          </p>
         </div>
       </header>
 
@@ -147,7 +169,7 @@ export function IndicatorTypesDonutCard({ rows }) {
                 fill="var(--text-primary)"
                 className="ts-donut-center-num"
               >
-                {activeSlice ? activeSlice.count.toLocaleString() : totalIndicators.toLocaleString()}
+                {(activeSlice ? activeSlice.count : activeRow ? activeRow.count : totalIndicators).toLocaleString()}
               </text>
               <text
                 x="80"
@@ -156,39 +178,41 @@ export function IndicatorTypesDonutCard({ rows }) {
                 fill="var(--text-muted)"
                 className="ts-donut-center-label"
               >
-                {activeSlice ? activeSlice.name : "ACTIVE IOCS"}
+                {activeRow ? activeRow.name : "ACTIVE IOCS"}
               </text>
             </svg>
           </div>
 
           <div className="ts-donut-legend">
-            {slices.map((slice, idx) => (
-              <div
-                key={slice.name}
-                className={
-                  hoveredIdx === idx
-                    ? "ts-legend-item ts-legend-item-active"
-                    : "ts-legend-item"
-                }
-                onMouseEnter={() => setHoveredIdx(idx)}
-                onMouseLeave={() => setHoveredIdx(null)}
-              >
-                <span className="ts-legend-label">
-                  <span
-                    className="ts-legend-swatch"
-                    style={{ backgroundColor: slice.color }}
-                    aria-hidden="true"
-                  />
-                  <span className="ts-mono">{slice.name}</span>
-                </span>
-                <span className="ts-legend-val ts-mono">
-                  {slice.count.toLocaleString()} ({slice.pct}%)
-                </span>
-              </div>
-            ))}
-            {rows.length > 6 && (
-              <div className="ts-legend-more ts-mono">+{rows.length - 6} additional type(s) in list</div>
-            )}
+            {rows.map((item, idx) => {
+              const pct = totalIndicators > 0 ? Math.round((item.count / totalIndicators) * 100) : 0;
+              const swatchColor =
+                idx < DONUT_PALETTE.length ? DONUT_PALETTE[idx] : "var(--text-muted)";
+              return (
+                <div
+                  key={item.name}
+                  className={
+                    hoveredIdx === idx
+                      ? "ts-legend-item ts-legend-item-active"
+                      : "ts-legend-item"
+                  }
+                  onMouseEnter={() => setHoveredIdx(idx)}
+                  onMouseLeave={() => setHoveredIdx(null)}
+                >
+                  <span className="ts-legend-label">
+                    <span
+                      className="ts-legend-swatch"
+                      style={{ backgroundColor: swatchColor }}
+                      aria-hidden="true"
+                    />
+                    <span className="ts-mono">{item.name}</span>
+                  </span>
+                  <span className="ts-legend-val ts-mono">
+                    {item.count.toLocaleString()} ({pct}%)
+                  </span>
+                </div>
+              );
+            })}
           </div>
         </div>
       )}

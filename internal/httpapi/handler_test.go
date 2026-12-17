@@ -395,10 +395,10 @@ func TestHandler_ListPulsesFiltersAndFilterOptionsEndpoint(t *testing.T) {
 
 type fakeAnalyticsService struct {
 	timelineFn  func(ctx context.Context, days int) ([]models.TimelinePoint, error)
-	typesFn     func(ctx context.Context, limit int) ([]models.CategoryCount, error)
-	malwareFn   func(ctx context.Context, limit int) ([]models.CategoryCount, error)
-	countriesFn func(ctx context.Context, limit int) ([]models.CategoryCount, error)
-	industryFn  func(ctx context.Context, limit int) ([]models.CategoryCount, error)
+	typesFn     func(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
+	malwareFn   func(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
+	countriesFn func(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
+	industryFn  func(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
 }
 
 func (f *fakeAnalyticsService) PulsesOverTime(ctx context.Context, days int) ([]models.TimelinePoint, error) {
@@ -408,50 +408,56 @@ func (f *fakeAnalyticsService) PulsesOverTime(ctx context.Context, days int) ([]
 	return []models.TimelinePoint{}, nil
 }
 
-func (f *fakeAnalyticsService) IndicatorTypes(ctx context.Context, limit int) ([]models.CategoryCount, error) {
+func (f *fakeAnalyticsService) IndicatorTypes(ctx context.Context, days, limit int) ([]models.CategoryCount, error) {
 	if f.typesFn != nil {
-		return f.typesFn(ctx, limit)
+		return f.typesFn(ctx, days, limit)
 	}
 	return []models.CategoryCount{}, nil
 }
 
-func (f *fakeAnalyticsService) TopMalwareFamilies(ctx context.Context, limit int) ([]models.CategoryCount, error) {
+func (f *fakeAnalyticsService) TopMalwareFamilies(ctx context.Context, days, limit int) ([]models.CategoryCount, error) {
 	if f.malwareFn != nil {
-		return f.malwareFn(ctx, limit)
+		return f.malwareFn(ctx, days, limit)
 	}
 	return []models.CategoryCount{}, nil
 }
 
-func (f *fakeAnalyticsService) TopCountries(ctx context.Context, limit int) ([]models.CategoryCount, error) {
+func (f *fakeAnalyticsService) TopCountries(ctx context.Context, days, limit int) ([]models.CategoryCount, error) {
 	if f.countriesFn != nil {
-		return f.countriesFn(ctx, limit)
+		return f.countriesFn(ctx, days, limit)
 	}
 	return []models.CategoryCount{}, nil
 }
 
-func (f *fakeAnalyticsService) TopIndustries(ctx context.Context, limit int) ([]models.CategoryCount, error) {
+func (f *fakeAnalyticsService) TopIndustries(ctx context.Context, days, limit int) ([]models.CategoryCount, error) {
 	if f.industryFn != nil {
-		return f.industryFn(ctx, limit)
+		return f.industryFn(ctx, days, limit)
 	}
 	return []models.CategoryCount{}, nil
 }
 
 func TestHandler_AnalyticsEndpointsAndClickHouseDownResilience(t *testing.T) {
 	pgSvc := &fakeQueryService{}
+	var seenDays []int
 	analyticsSvc := &fakeAnalyticsService{
 		timelineFn: func(ctx context.Context, days int) ([]models.TimelinePoint, error) {
+			seenDays = append(seenDays, days)
 			return []models.TimelinePoint{{Date: "2026-12-16", Count: 4}}, nil
 		},
-		typesFn: func(ctx context.Context, limit int) ([]models.CategoryCount, error) {
+		typesFn: func(ctx context.Context, days, limit int) ([]models.CategoryCount, error) {
+			seenDays = append(seenDays, days)
 			return []models.CategoryCount{{Name: "IPv4", Count: 12}}, nil
 		},
-		malwareFn: func(ctx context.Context, limit int) ([]models.CategoryCount, error) {
+		malwareFn: func(ctx context.Context, days, limit int) ([]models.CategoryCount, error) {
+			seenDays = append(seenDays, days)
 			return []models.CategoryCount{{Name: "XenoRAT", Count: 2}}, nil
 		},
-		countriesFn: func(ctx context.Context, limit int) ([]models.CategoryCount, error) {
+		countriesFn: func(ctx context.Context, days, limit int) ([]models.CategoryCount, error) {
+			seenDays = append(seenDays, days)
 			return []models.CategoryCount{{Name: "Germany", Count: 3}}, nil
 		},
-		industryFn: func(ctx context.Context, limit int) ([]models.CategoryCount, error) {
+		industryFn: func(ctx context.Context, days, limit int) ([]models.CategoryCount, error) {
+			seenDays = append(seenDays, days)
 			return []models.CategoryCount{{Name: "Finance", Count: 5}}, nil
 		},
 	}
@@ -462,10 +468,11 @@ func TestHandler_AnalyticsEndpointsAndClickHouseDownResilience(t *testing.T) {
 		want string
 	}{
 		{"/api/v1/analytics/pulses-over-time?days=7", `"date":"2026-12-16","count":4`},
-		{"/api/v1/analytics/indicator-types?limit=5", `"name":"IPv4","count":12`},
-		{"/api/v1/analytics/malware-families?limit=5", `"name":"XenoRAT","count":2`},
-		{"/api/v1/analytics/countries?limit=5", `"name":"Germany","count":3`},
-		{"/api/v1/analytics/industries?limit=5", `"name":"Finance","count":5`},
+		{"/api/v1/analytics/pulses-over-time?days=0", `"granularity":"month"`},
+		{"/api/v1/analytics/indicator-types?days=7&limit=5", `"name":"IPv4","count":12`},
+		{"/api/v1/analytics/malware-families?days=0&limit=5", `"name":"XenoRAT","count":2`},
+		{"/api/v1/analytics/countries?days=30&limit=5", `"name":"Germany","count":3`},
+		{"/api/v1/analytics/industries?days=90&limit=5", `"name":"Finance","count":5`},
 	} {
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
@@ -474,11 +481,27 @@ func TestHandler_AnalyticsEndpointsAndClickHouseDownResilience(t *testing.T) {
 		}
 	}
 
+	wantDays := []int{7, 0, 7, 0, 30, 90}
+	if len(seenDays) != len(wantDays) {
+		t.Fatalf("expected %d calls, got %v", len(wantDays), seenDays)
+	}
+	for i := range wantDays {
+		if seenDays[i] != wantDays[i] {
+			t.Fatalf("call %d days=%d, want %d (all=%v)", i, seenDays[i], wantDays[i], seenDays)
+		}
+	}
+
 	// Bad parameters return 400.
-	recBad := httptest.NewRecorder()
-	router.ServeHTTP(recBad, httptest.NewRequest(http.MethodGet, "/api/v1/analytics/pulses-over-time?days=999", nil))
-	if recBad.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for days=999, got %d", recBad.Code)
+	for _, badPath := range []string{
+		"/api/v1/analytics/pulses-over-time?days=999",
+		"/api/v1/analytics/pulses-over-time?days=-1",
+		"/api/v1/analytics/malware-families?days=-5",
+	} {
+		recBad := httptest.NewRecorder()
+		router.ServeHTTP(recBad, httptest.NewRequest(http.MethodGet, badPath, nil))
+		if recBad.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d", badPath, recBad.Code)
+		}
 	}
 
 	// When ClickHouse is down/unavailable, analytics returns 503 while /health and /api/v1/pulses stay 200!
