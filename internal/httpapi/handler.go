@@ -1,11 +1,14 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
+	"mime"
 	"net/http"
 	"net/url"
 	"path"
@@ -13,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"alienvault-collector/internal/clients"
+	"alienvault-collector/internal/config"
 	"alienvault-collector/internal/models"
 	"alienvault-collector/internal/repository"
 	"alienvault-collector/internal/services"
@@ -34,21 +39,24 @@ type healthResponse struct {
 	Database string `json:"database"`
 }
 
-// Handler exposes read-only REST endpoints backed by services.QueryService and optional AnalyticsQueryService.
+// Handler exposes read-only REST endpoints backed by services.QueryService and optional AnalyticsQueryService and AIService.
 type Handler struct {
-	svc       services.QueryService
-	analytics services.AnalyticsQueryService
+	svc            services.QueryService
+	analytics      services.AnalyticsQueryService
+	ai             services.AIService
+	aiTimeout      time.Duration
+	allowedAIHosts map[string]struct{}
 }
 
 // NewRouter builds a net/http ServeMux with all read-only Stage 5 API endpoints.
 func NewRouter(svc services.QueryService) http.Handler {
-	return newRouter(svc, nil, nil, false)
+	return newRouter(svc, nil, nil, 0, nil, nil, false)
 }
 
 // NewRouterWithUI builds a net/http ServeMux with Stage 5 API endpoints plus an
 // embedded static UI filesystem (when hasUI is true).
 func NewRouterWithUI(svc services.QueryService, uiFS fs.FS, hasUI bool) http.Handler {
-	return newRouter(svc, nil, uiFS, hasUI)
+	return newRouter(svc, nil, nil, 0, nil, uiFS, hasUI)
 }
 
 // NewRouterWithAnalytics builds a net/http ServeMux including Stage 7 ClickHouse analytics endpoints.
@@ -58,11 +66,52 @@ func NewRouterWithAnalytics(
 	uiFS fs.FS,
 	hasUI bool,
 ) http.Handler {
-	return newRouter(svc, analytics, uiFS, hasUI)
+	return newRouter(svc, analytics, nil, 0, nil, uiFS, hasUI)
 }
 
-func newRouter(svc services.QueryService, analytics services.AnalyticsQueryService, uiFS fs.FS, hasUI bool) http.Handler {
-	h := &Handler{svc: svc, analytics: analytics}
+// NewRouterWithAnalyticsAndAI builds a net/http ServeMux including analytics and Ask ThreatScope AI endpoints.
+func NewRouterWithAnalyticsAndAI(
+	svc services.QueryService,
+	analytics services.AnalyticsQueryService,
+	ai services.AIService,
+	aiTimeout time.Duration,
+	allowedAIHosts []string,
+	uiFS fs.FS,
+	hasUI bool,
+) http.Handler {
+	return newRouter(svc, analytics, ai, aiTimeout, allowedAIHosts, uiFS, hasUI)
+}
+
+func newRouter(
+	svc services.QueryService,
+	analytics services.AnalyticsQueryService,
+	ai services.AIService,
+	aiTimeout time.Duration,
+	allowedAIHosts []string,
+	uiFS fs.FS,
+	hasUI bool,
+) http.Handler {
+	if aiTimeout <= 0 {
+		aiTimeout = config.DefaultOllamaTimeout
+	}
+	if len(allowedAIHosts) == 0 {
+		allowedAIHosts = config.DeriveAllowedAIHosts(config.DefaultServerAddr, "")
+	}
+	allowedSet := make(map[string]struct{}, len(allowedAIHosts))
+	for _, host := range allowedAIHosts {
+		norm := strings.ToLower(strings.TrimSpace(host))
+		if norm != "" {
+			allowedSet[norm] = struct{}{}
+		}
+	}
+
+	h := &Handler{
+		svc:            svc,
+		analytics:      analytics,
+		ai:             ai,
+		aiTimeout:      aiTimeout,
+		allowedAIHosts: allowedSet,
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", h.handleHealth)
@@ -84,6 +133,9 @@ func newRouter(svc services.QueryService, analytics services.AnalyticsQueryServi
 	mux.HandleFunc("GET /api/v1/analytics/industries", h.handleAnalyticsBreakdown(services.DefaultAnalyticsTopLimit, services.MaxAnalyticsTopLimit, func(a services.AnalyticsQueryService, r *http.Request, days, limit int) ([]models.CategoryCount, error) {
 		return a.TopIndustries(r.Context(), days, limit)
 	}))
+	mux.HandleFunc("GET /api/v1/ai/status", h.handleAIStatus)
+	mux.HandleFunc("POST /api/v1/ai/search-filters", h.handleAISearchFilters)
+	mux.HandleFunc("POST /api/v1/ai/explain-pulse", h.handleAIExplainPulse)
 	mux.HandleFunc("GET /api/", h.handleNotFound)
 
 	if hasUI && uiFS != nil {
@@ -272,6 +324,19 @@ func (h *Handler) writeServiceError(w http.ResponseWriter, err error) {
 	case errors.Is(err, services.ErrInvalidInput):
 		msg := strings.TrimPrefix(err.Error(), services.ErrInvalidInput.Error()+": ")
 		writeError(w, http.StatusBadRequest, "bad_request", msg)
+	case errors.Is(err, services.ErrAIBusy):
+		writeError(w, http.StatusTooManyRequests, "ai_busy", "another AI request is already in progress")
+	case errors.Is(err, services.ErrAIServiceDisabled), errors.Is(err, clients.ErrOllamaUnavailable):
+		log.Printf("AI service unavailable: %v", err)
+		writeError(w, http.StatusServiceUnavailable, "ai_unavailable", "local Ollama assistant is unavailable")
+	case errors.Is(err, clients.ErrOllamaTimeout):
+		log.Printf("AI request timed out: %v", err)
+		writeError(w, http.StatusGatewayTimeout, "ai_timeout", "local Ollama request timed out")
+	case errors.Is(err, clients.ErrOllamaBadResponse):
+		log.Printf("AI bad response: %v", err)
+		writeError(w, http.StatusBadGateway, "ai_bad_response", "local Ollama returned an invalid structured response")
+	case errors.Is(err, context.Canceled):
+		return
 	case errors.Is(err, services.ErrAnalyticsUnavailable):
 		log.Printf("Analytics query unavailable: %v", err)
 		writeError(w, http.StatusServiceUnavailable, "analytics_unavailable", "analytics service unavailable")
@@ -281,6 +346,136 @@ func (h *Handler) writeServiceError(w http.ResponseWriter, err error) {
 		log.Printf("Internal API error: %v", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
 	}
+}
+
+const maxAIRequestBodyBytes = 16 * 1024
+
+func (h *Handler) handleAIStatus(w http.ResponseWriter, r *http.Request) {
+	if err := rejectAllQueryParams(r.URL.Query()); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if h.ai == nil {
+		writeJSON(w, http.StatusOK, models.AIStatusResponse{
+			Configured:     false,
+			TimeoutSeconds: int(h.aiTimeout.Seconds()),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, h.ai.Status())
+}
+
+func (h *Handler) handleAISearchFilters(w http.ResponseWriter, r *http.Request) {
+	if !h.prepareAIPOST(w, r) {
+		return
+	}
+	var req models.AISearchFiltersRequest
+	if !decodeStrictJSONBody(w, r, &req) {
+		return
+	}
+	resp, err := h.ai.SuggestPulseFilters(r.Context(), req.Question)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleAIExplainPulse(w http.ResponseWriter, r *http.Request) {
+	if !h.prepareAIPOST(w, r) {
+		return
+	}
+	var req models.AIExplainPulseRequest
+	if !decodeStrictJSONBody(w, r, &req) {
+		return
+	}
+	resp, err := h.ai.ExplainPulse(r.Context(), req.PulseID)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) prepareAIPOST(w http.ResponseWriter, r *http.Request) bool {
+	if err := rejectAllQueryParams(r.URL.Query()); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return false
+	}
+	if !h.isAllowedAIHostAndOrigin(w, r) {
+		return false
+	}
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+		return false
+	}
+	if h.ai == nil {
+		writeError(w, http.StatusServiceUnavailable, "ai_unavailable", "local Ollama assistant is unavailable")
+		return false
+	}
+	// Extend the HTTP write deadline for this AI request so long Ollama inference
+	// can exceed SERVER_WRITE_TIMEOUT without loosening normal API timeouts.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(h.aiTimeout + 10*time.Second))
+	return true
+}
+
+func (h *Handler) isAllowedAIHostAndOrigin(w http.ResponseWriter, r *http.Request) bool {
+	host := strings.ToLower(strings.TrimSpace(r.Host))
+	if host == "" {
+		writeError(w, http.StatusForbidden, "forbidden", "missing Host header")
+		return false
+	}
+	if _, ok := h.allowedAIHosts[host]; !ok {
+		writeError(w, http.StatusForbidden, "forbidden", "host header not allowed")
+		return false
+	}
+
+	if fetchSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); strings.EqualFold(fetchSite, "cross-site") {
+		writeError(w, http.StatusForbidden, "forbidden", "cross-site AI requests are not allowed")
+		return false
+	}
+
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		parsedOrigin, err := url.Parse(origin)
+		if err != nil ||
+			(parsedOrigin.Scheme != "http" && parsedOrigin.Scheme != "https") ||
+			parsedOrigin.User != nil ||
+			(parsedOrigin.Path != "" && parsedOrigin.Path != "/") ||
+			parsedOrigin.RawQuery != "" ||
+			parsedOrigin.Fragment != "" {
+			writeError(w, http.StatusForbidden, "forbidden", "invalid Origin header")
+			return false
+		}
+		originHost := strings.ToLower(strings.TrimSpace(parsedOrigin.Host))
+		if _, ok := h.allowedAIHosts[originHost]; !ok || !strings.EqualFold(originHost, host) {
+			writeError(w, http.StatusForbidden, "forbidden", "origin header not allowed")
+			return false
+		}
+	}
+
+	return true
+}
+
+func decodeStrictJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxAIRequestBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body is too large")
+			return false
+		}
+		writeError(w, http.StatusBadRequest, "bad_request", "request body must be valid JSON")
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "bad_request", "request body must contain a single JSON object")
+		return false
+	}
+	return true
 }
 
 func (h *Handler) handleAnalyticsPulsesOverTime(w http.ResponseWriter, r *http.Request) {

@@ -18,6 +18,7 @@ Go + PostgreSQL collector for AlienVault OTX subscribed pulses, paired with a re
 - `COLLECTION_INTERVAL` (`0` = one-shot, e.g. `15m` for scheduled), `COLLECTION_RUN_TIMEOUT` (`10m`), `COLLECTION_INITIAL_RUN_TIMEOUT` (`30m`), `COLLECTION_CHECKPOINT_OVERLAP` (`5m`)
 - `SOFT_DELETE_REMOVED_INDICATORS` (`false`)
 - `SERVER_ADDR` (`127.0.0.1:8080`), `SERVER_QUERY_TIMEOUT` (`5s`), `SERVER_WRITE_TIMEOUT` (`15s`)
+- `OLLAMA_URL` (`http://127.0.0.1:11434`), `OLLAMA_MODEL` (`qwen3.5:4b`), `OLLAMA_TIMEOUT` (`120s`), `OLLAMA_KEEP_ALIVE` (`10m`), `OLLAMA_NUM_CTX` (`4096`)
 - `KAFKA_BROKERS` (`127.0.0.1:9092`), `KAFKA_TOPIC` (`otx.pulses.events`), `OUTBOX_POLL_INTERVAL` (`2s`), `OUTBOX_BATCH_SIZE` (`50`), `OUTBOX_SEND_TIMEOUT` (`10s`), `OUTBOX_ONE_SHOT` (`false`)
 - `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`, `CLICKHOUSE_DB` (`alienvault_analytics`), `CLICKHOUSE_URL` (optional for `cmd/server`, required by `cmd/analytics`)
 - `ANALYTICS_KAFKA_GROUP` (`alienvault-analytics`), `ANALYTICS_BATCH_SIZE` (`50`), `ANALYTICS_RUN_BACKFILL` (`true`), `ANALYTICS_BACKFILL_ONLY` (`false`), `ANALYTICS_QUERY_TIMEOUT` (`5s`)

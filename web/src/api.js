@@ -120,3 +120,48 @@ export function fetchTopIndustries({ days = 30, limit = 10, signal }) {
   });
   return requestJSON(`/api/v1/analytics/industries?${params.toString()}`, signal);
 }
+
+async function postJSON(url, body, signal) {
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify(body),
+    signal,
+  });
+
+  let data = null;
+  try {
+    data = await resp.json();
+  } catch {
+    data = null;
+  }
+
+  if (!resp.ok) {
+    const msg =
+      data && data.error && data.error.message
+        ? data.error.message
+        : `Request failed with status ${resp.status}`;
+    const err = new Error(msg);
+    err.status = resp.status;
+    err.code = data && data.error && data.error.code ? data.error.code : "";
+    err.payload = data;
+    throw err;
+  }
+
+  return data;
+}
+
+export function fetchAIStatus(signal) {
+  return requestJSON("/api/v1/ai/status", signal);
+}
+
+export function aiSearchFilters({ question, signal }) {
+  return postJSON("/api/v1/ai/search-filters", { question }, signal);
+}
+
+export function aiExplainPulse({ pulseId, signal }) {
+  return postJSON("/api/v1/ai/explain-pulse", { pulse_id: pulseId }, signal);
+}

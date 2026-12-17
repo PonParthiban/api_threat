@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -52,6 +53,15 @@ const (
 	DefaultAnalyticsWriteTimeout    = 15 * time.Second
 	DefaultAnalyticsBackfillEnabled = true
 	DefaultAnalyticsBackfillOnly    = false
+
+	DefaultOllamaURL       = "http://127.0.0.1:11434"
+	DefaultOllamaModel     = "qwen3.5:4b"
+	DefaultOllamaTimeout   = 120 * time.Second
+	MaxOllamaTimeout       = 5 * time.Minute
+	DefaultOllamaKeepAlive = "10m"
+	DefaultOllamaNumCtx    = 4096
+	MinOllamaNumCtx        = 2048
+	MaxOllamaNumCtx        = 32768
 )
 
 // ServerConfig holds validated HTTP server configuration for cmd/server.
@@ -235,6 +245,121 @@ func LoadAnalyticsConfig(serverWriteTimeout time.Duration) (AnalyticsConfig, err
 	}
 
 	return cfg, nil
+}
+
+// OllamaConfig holds validated local Ollama settings for Ask ThreatScope.
+type OllamaConfig struct {
+	BaseURL      string
+	Model        string
+	Timeout      time.Duration
+	KeepAlive    string
+	NumCtx       int
+	AllowedHosts []string
+}
+
+// LoadOllamaConfig reads and validates local Ollama settings from .env and environment variables.
+func LoadOllamaConfig(listenAddr string) (OllamaConfig, error) {
+	if err := godotenv.Load(); err != nil {
+		log.Println(".env file not found, checking system environment")
+	}
+
+	cfg := OllamaConfig{
+		BaseURL:      DefaultOllamaURL,
+		Model:        DefaultOllamaModel,
+		Timeout:      DefaultOllamaTimeout,
+		KeepAlive:    DefaultOllamaKeepAlive,
+		NumCtx:       DefaultOllamaNumCtx,
+		AllowedHosts: DeriveAllowedAIHosts(listenAddr, os.Getenv("AI_ALLOWED_HOSTS")),
+	}
+
+	if rawURL := strings.TrimSpace(os.Getenv("OLLAMA_URL")); rawURL != "" {
+		parsed, err := url.Parse(rawURL)
+		if err != nil {
+			return OllamaConfig{}, fmt.Errorf("invalid OLLAMA_URL %q: %w", rawURL, err)
+		}
+		if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return OllamaConfig{}, fmt.Errorf("invalid OLLAMA_URL %q: expected http:// or https:// URL with host", rawURL)
+		}
+		if parsed.User != nil {
+			return OllamaConfig{}, fmt.Errorf("invalid OLLAMA_URL %q: embedded userinfo is not allowed", rawURL)
+		}
+		parsed.RawQuery = ""
+		parsed.Fragment = ""
+		cfg.BaseURL = strings.TrimRight(parsed.String(), "/")
+	}
+
+	if rawModel := strings.TrimSpace(os.Getenv("OLLAMA_MODEL")); rawModel != "" {
+		cfg.Model = rawModel
+	}
+
+	var err error
+	if cfg.Timeout, err = parsePositiveDuration("OLLAMA_TIMEOUT", cfg.Timeout); err != nil {
+		return OllamaConfig{}, err
+	}
+	if cfg.Timeout > MaxOllamaTimeout {
+		return OllamaConfig{}, fmt.Errorf("OLLAMA_TIMEOUT (%s) must be <= %s", cfg.Timeout, MaxOllamaTimeout)
+	}
+
+	if rawKeepAlive := strings.TrimSpace(os.Getenv("OLLAMA_KEEP_ALIVE")); rawKeepAlive != "" {
+		if rawKeepAlive != "0" && rawKeepAlive != "-1" {
+			d, err := time.ParseDuration(rawKeepAlive)
+			if err != nil {
+				return OllamaConfig{}, fmt.Errorf("invalid OLLAMA_KEEP_ALIVE %q: expected duration (e.g. 10m), 0, or -1: %w", rawKeepAlive, err)
+			}
+			if d <= 0 {
+				return OllamaConfig{}, fmt.Errorf("OLLAMA_KEEP_ALIVE (%s) must be > 0, 0, or -1", rawKeepAlive)
+			}
+		}
+		cfg.KeepAlive = rawKeepAlive
+	}
+
+	if cfg.NumCtx, err = parseIntRangeEnv("OLLAMA_NUM_CTX", cfg.NumCtx, MinOllamaNumCtx, MaxOllamaNumCtx); err != nil {
+		return OllamaConfig{}, err
+	}
+
+	return cfg, nil
+}
+
+// DeriveAllowedAIHosts returns normalized host[:port] values allowed on AI POST endpoints.
+func DeriveAllowedAIHosts(listenAddr, extraHosts string) []string {
+	seen := make(map[string]struct{})
+	out := make([]string, 0, 8)
+	add := func(h string) {
+		norm := strings.ToLower(strings.TrimSpace(h))
+		if norm == "" {
+			return
+		}
+		if _, ok := seen[norm]; ok {
+			return
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+
+	addr := strings.TrimSpace(listenAddr)
+	if addr == "" {
+		addr = DefaultServerAddr
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err == nil && port != "" {
+		if host == "" || host == "0.0.0.0" || host == "::" || host == "127.0.0.1" || strings.EqualFold(host, "localhost") || host == "::1" {
+			add(net.JoinHostPort("127.0.0.1", port))
+			add(net.JoinHostPort("localhost", port))
+			add(net.JoinHostPort("::1", port))
+			// Include local Vite dev proxy host/ports (changeOrigin: false in web/vite.config.js).
+			add("127.0.0.1:5174")
+			add("localhost:5174")
+			add("[::1]:5174")
+		} else {
+			add(net.JoinHostPort(host, port))
+		}
+	}
+
+	for _, part := range strings.Split(extraHosts, ",") {
+		add(part)
+	}
+
+	return out
 }
 
 // AnalyticsWorkerConfig holds validated configuration for cmd/analytics.

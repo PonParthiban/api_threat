@@ -11,6 +11,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"alienvault-collector/internal/clients"
 	"alienvault-collector/internal/models"
 	"alienvault-collector/internal/repository"
 	"alienvault-collector/internal/services"
@@ -524,5 +525,183 @@ func TestHandler_AnalyticsEndpointsAndClickHouseDownResilience(t *testing.T) {
 	downRouter.ServeHTTP(recPulses, httptest.NewRequest(http.MethodGet, "/api/v1/pulses", nil))
 	if recPulses.Code != http.StatusOK {
 		t.Fatalf("expected /api/v1/pulses 200 when ClickHouse is down, got %d", recPulses.Code)
+	}
+}
+
+func TestHandler_AIEndpointsSecurityConcurrencyAndOffline(t *testing.T) {
+	pgSvc := &fakeQueryService{
+		filterOptionsFn: func(context.Context) (models.PulseFilterOptions, error) {
+			return models.PulseFilterOptions{
+				Tags:           []models.FilterOption{{Value: "ransomware", Count: 5}},
+				Countries:      []models.FilterOption{{Value: "united states", Count: 4}},
+				Industries:     []models.FilterOption{{Value: "healthcare", Count: 3}},
+				IndicatorTypes: []models.FilterOption{{Value: "IPv4", Count: 10}},
+			}, nil
+		},
+		getPulseFn: func(_ context.Context, id string) (models.PulseRecord, error) {
+			if id == "missing" {
+				return models.PulseRecord{}, repository.ErrNotFound
+			}
+			return models.PulseRecord{
+				ID:          id,
+				Name:        "Sample Malware Campaign",
+				Description: "Observed Cobalt Strike C2 activity.",
+				TLP:         "amber",
+				Tags:        []string{"ransomware"},
+			}, nil
+		},
+		listIndicatorsFn: func(_ context.Context, pulseID string, limit, offset int) (models.PaginatedIndicators, error) {
+			return models.PaginatedIndicators{
+				PulseID: pulseID,
+				Total:   1,
+				Results: []models.IndicatorRecord{{ID: 1, PulseID: pulseID, Type: "IPv4", Indicator: "203.0.113.10", IsActive: true}},
+			}, nil
+		},
+	}
+
+	inFlightStarted := make(chan struct{}, 1)
+	releaseInFlight := make(chan struct{})
+	blockFirstCall := false
+
+	fakeOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model    string `json:"model"`
+			Think    *bool  `json:"think"`
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+			Options struct {
+				NumCtx int `json:"num_ctx"`
+			} `json:"options"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.Think == nil || *req.Think {
+			t.Fatalf("expected think=false")
+		}
+		if req.Options.NumCtx != 4096 {
+			t.Fatalf("expected num_ctx=4096, got %d", req.Options.NumCtx)
+		}
+
+		if blockFirstCall {
+			select {
+			case inFlightStarted <- struct{}{}:
+			default:
+			}
+			<-releaseInFlight
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if len(req.Messages) > 1 && strings.Contains(req.Messages[1].Content, "<untrusted_otx_data>") {
+			_, _ = w.Write([]byte(`{"model":"qwen3.5:4b","done":true,"message":{"role":"assistant","content":"{\"summary\":\"Plain-text pulse summary.\",\"key_themes\":[\"C2 activity\"],\"suggested_checks\":[\"Search proxy logs for 203.0.113.10\"],\"caveats\":[]}"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"model":"qwen3.5:4b","done":true,"message":{"role":"assistant","content":"{\"q\":\"\",\"tag\":\"ransomware\",\"country\":\"United States\",\"industry\":\"healthcare\",\"indicator_type\":\"ipv4\",\"modified_from\":\"\",\"modified_to\":\"\",\"unapplied_parts\":[],\"notes\":\"Matched filters\"}"}}`))
+	}))
+	defer fakeOllama.Close()
+
+	client, err := clients.NewHTTPOllamaClient(fakeOllama.URL, "qwen3.5:4b", 120*time.Second, "10m", 4096)
+	if err != nil {
+		t.Fatalf("NewHTTPOllamaClient: %v", err)
+	}
+	aiSvc := services.NewOllamaAIService(pgSvc, client, "qwen3.5:4b", 120*time.Second, "10m", 4096)
+	router := NewRouterWithAnalyticsAndAI(pgSvc, nil, aiSvc, 120*time.Second, []string{"127.0.0.1:8080", "127.0.0.1:5174"}, nil, false)
+
+	// 1. Foreign Host -> 403
+	reqBadHost := httptest.NewRequest(http.MethodPost, "/api/v1/ai/search-filters", strings.NewReader(`{"question":"ransomware"}`))
+	reqBadHost.Host = "evil.example"
+	reqBadHost.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, reqBadHost)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for foreign Host, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 2. Foreign Origin -> 403
+	reqBadOrigin := httptest.NewRequest(http.MethodPost, "/api/v1/ai/search-filters", strings.NewReader(`{"question":"ransomware"}`))
+	reqBadOrigin.Host = "127.0.0.1:8080"
+	reqBadOrigin.Header.Set("Origin", "https://attacker.example")
+	reqBadOrigin.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqBadOrigin)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for foreign Origin, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 3. Non-JSON Content-Type -> 415
+	reqBadCT := httptest.NewRequest(http.MethodPost, "/api/v1/ai/search-filters", strings.NewReader(`question=ransomware`))
+	reqBadCT.Host = "127.0.0.1:8080"
+	reqBadCT.Header.Set("Origin", "http://127.0.0.1:8080")
+	reqBadCT.Header.Set("Content-Type", "text/plain")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqBadCT)
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain Content-Type, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 4. Valid Search + Explain requests -> 200
+	reqSearch := httptest.NewRequest(http.MethodPost, "/api/v1/ai/search-filters", strings.NewReader(`{"question":"ransomware US healthcare ipv4"}`))
+	reqSearch.Host = "127.0.0.1:5174"
+	reqSearch.Header.Set("Origin", "http://127.0.0.1:5174")
+	reqSearch.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqSearch)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ai_generated":true`) || !strings.Contains(rec.Body.String(), `"indicator_type":"IPv4"`) {
+		t.Fatalf("expected valid AI search 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	reqExplain := httptest.NewRequest(http.MethodPost, "/api/v1/ai/explain-pulse", strings.NewReader(`{"pulse_id":"p1"}`))
+	reqExplain.Host = "127.0.0.1:8080"
+	reqExplain.Header.Set("Origin", "http://127.0.0.1:8080")
+	reqExplain.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqExplain)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"Plain-text pulse summary."`) {
+		t.Fatalf("expected valid AI explain 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 5. Concurrent second AI request while one is running -> 429
+	blockFirstCall = true
+	firstDone := make(chan int, 1)
+	go func() {
+		r1 := httptest.NewRequest(http.MethodPost, "/api/v1/ai/search-filters", strings.NewReader(`{"question":"hold lock"}`))
+		r1.Host = "127.0.0.1:8080"
+		r1.Header.Set("Content-Type", "application/json")
+		w1 := httptest.NewRecorder()
+		router.ServeHTTP(w1, r1)
+		firstDone <- w1.Code
+	}()
+	<-inFlightStarted
+
+	r2 := httptest.NewRequest(http.MethodPost, "/api/v1/ai/explain-pulse", strings.NewReader(`{"pulse_id":"p1"}`))
+	r2.Host = "127.0.0.1:8080"
+	r2.Header.Set("Content-Type", "application/json")
+	w2 := httptest.NewRecorder()
+	router.ServeHTTP(w2, r2)
+	close(releaseInFlight)
+	if w2.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when AI request already in flight, got %d (%s)", w2.Code, w2.Body.String())
+	}
+	if code1 := <-firstDone; code1 != http.StatusOK {
+		t.Fatalf("expected first request 200, got %d", code1)
+	}
+
+	// 6. Ollama offline -> 503 for AI endpoints while /health and /api/v1/pulses stay 200.
+	fakeOllama.Close()
+	rDown := httptest.NewRequest(http.MethodPost, "/api/v1/ai/search-filters", strings.NewReader(`{"question":"ransomware"}`))
+	rDown.Host = "127.0.0.1:8080"
+	rDown.Header.Set("Content-Type", "application/json")
+	wDown := httptest.NewRecorder()
+	router.ServeHTTP(wDown, rDown)
+	if wDown.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when Ollama offline, got %d (%s)", wDown.Code, wDown.Body.String())
+	}
+
+	wHealth := httptest.NewRecorder()
+	router.ServeHTTP(wHealth, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if wHealth.Code != http.StatusOK {
+		t.Fatalf("expected /health 200 when Ollama is offline, got %d", wHealth.Code)
 	}
 }

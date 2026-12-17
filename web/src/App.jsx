@@ -41,6 +41,7 @@ import {
 import { computeAnalyticsKPIs, formatWindowLabel } from "./analyticsHelpers.js";
 import { Sidebar } from "./components/Sidebar.jsx";
 import { Topbar } from "./components/Topbar.jsx";
+import { AskPanel } from "./components/AskPanel.jsx";
 import {
   IndicatorTypesDonutCard,
   RankedBarCard,
@@ -1237,6 +1238,7 @@ function AnalyticsView({ days, limit, reloadNonce }) {
 export default function App() {
   const [theme, setTheme] = useState(loadInitialTheme);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [askPanelOpen, setAskPanelOpen] = useState(false);
 
   const [screen, setScreen] = useState("pulses");
   const [returnScreen, setReturnScreen] = useState("pulses");
@@ -1318,6 +1320,12 @@ export default function App() {
   const handleClearFilters = useCallback(() => {
     setPulseFilters(EMPTY_PULSE_FILTERS);
     setPulseOffset(0);
+  }, []);
+
+  const handleApplyAskFilters = useCallback((patch) => {
+    setPulseFilters({ ...EMPTY_PULSE_FILTERS, ...patch });
+    setPulseOffset(0);
+    setScreen("pulses");
   }, []);
 
   const activeNavTab = screen === "pulse-detail" ? returnScreen : screen;
@@ -1407,9 +1415,12 @@ export default function App() {
           onToggleTheme={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           controls={topbarControls}
+          askOpen={askPanelOpen}
+          onToggleAsk={() => setAskPanelOpen((prev) => !prev)}
         />
 
-        <main className="ts-main">
+        <div className="ts-workspace-body">
+          <main className="ts-main">
           {screen === "pulses" && (
             <PulseListView
               limit={pulseLimit}
@@ -1454,7 +1465,16 @@ export default function App() {
               reloadNonce={analyticsReloadNonce}
             />
           )}
-        </main>
+          </main>
+
+          <AskPanel
+            open={askPanelOpen}
+            onClose={() => setAskPanelOpen(false)}
+            screen={screen}
+            selectedPulseId={selectedPulseId}
+            onApplyFilters={handleApplyAskFilters}
+          />
+        </div>
       </div>
     </div>
   );

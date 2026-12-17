@@ -333,3 +333,55 @@ func TestLoadAnalyticsConfigs(t *testing.T) {
 		t.Fatal("expected error when ANALYTICS_BATCH_SIZE exceeds maximum")
 	}
 }
+
+func TestLoadOllamaConfig_DefaultsOverridesAndValidation(t *testing.T) {
+	t.Setenv("OLLAMA_URL", "")
+	t.Setenv("OLLAMA_MODEL", "")
+	t.Setenv("OLLAMA_TIMEOUT", "")
+	t.Setenv("OLLAMA_KEEP_ALIVE", "")
+	t.Setenv("OLLAMA_NUM_CTX", "")
+	t.Setenv("AI_ALLOWED_HOSTS", "")
+
+	defCfg, err := LoadOllamaConfig("127.0.0.1:8080")
+	if err != nil {
+		t.Fatalf("LoadOllamaConfig defaults failed: %v", err)
+	}
+	if defCfg.BaseURL != DefaultOllamaURL || defCfg.Model != DefaultOllamaModel || defCfg.Timeout != DefaultOllamaTimeout || defCfg.KeepAlive != DefaultOllamaKeepAlive || defCfg.NumCtx != DefaultOllamaNumCtx {
+		t.Fatalf("unexpected Ollama defaults: %+v", defCfg)
+	}
+	if len(defCfg.AllowedHosts) < 3 {
+		t.Fatalf("expected derived local AllowedHosts, got %v", defCfg.AllowedHosts)
+	}
+
+	t.Setenv("OLLAMA_URL", "http://127.0.0.1:11435/")
+	t.Setenv("OLLAMA_MODEL", "qwen3.5:9b")
+	t.Setenv("OLLAMA_TIMEOUT", "180s")
+	t.Setenv("OLLAMA_KEEP_ALIVE", "30m")
+	t.Setenv("OLLAMA_NUM_CTX", "8192")
+	t.Setenv("AI_ALLOWED_HOSTS", "threatscope.local:8443")
+
+	overCfg, err := LoadOllamaConfig("127.0.0.1:8081")
+	if err != nil {
+		t.Fatalf("LoadOllamaConfig overrides failed: %v", err)
+	}
+	if overCfg.BaseURL != "http://127.0.0.1:11435" || overCfg.Model != "qwen3.5:9b" || overCfg.Timeout != 180*time.Second || overCfg.KeepAlive != "30m" || overCfg.NumCtx != 8192 {
+		t.Fatalf("unexpected Ollama overrides: %+v", overCfg)
+	}
+
+	t.Setenv("OLLAMA_TIMEOUT", "10m")
+	if _, err := LoadOllamaConfig("127.0.0.1:8080"); err == nil {
+		t.Fatal("expected error when OLLAMA_TIMEOUT exceeds MaxOllamaTimeout")
+	}
+	t.Setenv("OLLAMA_TIMEOUT", "120s")
+
+	t.Setenv("OLLAMA_URL", "ftp://127.0.0.1:11434")
+	if _, err := LoadOllamaConfig("127.0.0.1:8080"); err == nil {
+		t.Fatal("expected error for non-http OLLAMA_URL")
+	}
+	t.Setenv("OLLAMA_URL", "http://127.0.0.1:11434")
+
+	t.Setenv("OLLAMA_NUM_CTX", "512")
+	if _, err := LoadOllamaConfig("127.0.0.1:8080"); err == nil {
+		t.Fatal("expected error when OLLAMA_NUM_CTX < MinOllamaNumCtx")
+	}
+}

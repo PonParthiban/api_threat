@@ -1,4 +1,4 @@
-import { Menu, Moon, Sun } from "lucide-react";
+import { Menu, Moon, Sparkles, Sun } from "lucide-react";
 
 export function Topbar({
   title,
@@ -7,6 +7,8 @@ export function Topbar({
   onToggleTheme,
   onOpenMobileMenu,
   controls,
+  askOpen,
+  onToggleAsk,
 }) {
   const isDark = theme === "dark";
 
@@ -30,6 +32,17 @@ export function Topbar({
 
       <div className="ts-topbar-right">
         {controls && <div className="ts-topbar-controls">{controls}</div>}
+
+        <button
+          type="button"
+          className={askOpen ? "ts-btn ts-btn-compact ts-btn-primary" : "ts-btn ts-btn-compact"}
+          onClick={onToggleAsk}
+          aria-expanded={askOpen}
+          aria-controls="ask-threatscope-panel"
+        >
+          <Sparkles size={14} aria-hidden="true" />
+          <span>Ask ThreatScope</span>
+        </button>
 
         <button
           type="button"

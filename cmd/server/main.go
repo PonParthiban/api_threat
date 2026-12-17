@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"alienvault-collector/internal/clickhouse"
+	"alienvault-collector/internal/clients"
 	"alienvault-collector/internal/config"
 	"alienvault-collector/internal/database"
 	"alienvault-collector/internal/httpapi"
@@ -63,13 +64,47 @@ func main() {
 	}
 	analyticsService := services.NewClickHouseQueryService(analyticsReader, analyticsCfg.QueryTimeout)
 
+	var aiService services.AIService
+	ollamaCfg, err := config.LoadOllamaConfig(cfg.ListenAddr)
+	if err != nil {
+		log.Printf("Ollama AI configuration invalid (Ask ThreatScope disabled): %v", err)
+	} else {
+		ollamaClient, clientErr := clients.NewHTTPOllamaClient(
+			ollamaCfg.BaseURL,
+			ollamaCfg.Model,
+			ollamaCfg.Timeout,
+			ollamaCfg.KeepAlive,
+			ollamaCfg.NumCtx,
+		)
+		if clientErr != nil {
+			log.Printf("Ollama client init failed (Ask ThreatScope disabled): %v", clientErr)
+		} else {
+			aiService = services.NewOllamaAIService(
+				queryService,
+				ollamaClient,
+				ollamaCfg.Model,
+				ollamaCfg.Timeout,
+				ollamaCfg.KeepAlive,
+				ollamaCfg.NumCtx,
+			)
+		}
+	}
+
 	uiFS, hasUI := web.DistFS()
 	if hasUI {
 		log.Println("Serving embedded React UI from web/dist")
 	} else {
 		log.Println("Embedded UI not found (web/dist not built); serving API endpoints only")
 	}
-	router := httpapi.NewRouterWithAnalytics(queryService, analyticsService, uiFS, hasUI)
+	router := httpapi.NewRouterWithAnalyticsAndAI(
+		queryService,
+		analyticsService,
+		aiService,
+		ollamaCfg.Timeout,
+		ollamaCfg.AllowedHosts,
+		uiFS,
+		hasUI,
+	)
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
