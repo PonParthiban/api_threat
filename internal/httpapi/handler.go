@@ -136,6 +136,7 @@ func newRouter(
 	mux.HandleFunc("GET /api/v1/ai/status", h.handleAIStatus)
 	mux.HandleFunc("POST /api/v1/ai/search-filters", h.handleAISearchFilters)
 	mux.HandleFunc("POST /api/v1/ai/explain-pulse", h.handleAIExplainPulse)
+	mux.HandleFunc("POST /api/v1/ai/ask", h.handleAIAsk)
 	mux.HandleFunc("GET /api/", h.handleNotFound)
 
 	if hasUI && uiFS != nil {
@@ -326,6 +327,15 @@ func (h *Handler) writeServiceError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "bad_request", msg)
 	case errors.Is(err, services.ErrAIBusy):
 		writeError(w, http.StatusTooManyRequests, "ai_busy", "another AI request is already in progress")
+	case errors.Is(err, clients.ErrRetrievalUnavailable):
+		log.Printf("Retrieval service unavailable: %v", err)
+		writeError(w, http.StatusServiceUnavailable, "retrieval_unavailable", "local retrieval service is unavailable")
+	case errors.Is(err, clients.ErrRetrievalTimeout):
+		log.Printf("Retrieval request timed out: %v", err)
+		writeError(w, http.StatusGatewayTimeout, "retrieval_timeout", "local retrieval request timed out")
+	case errors.Is(err, clients.ErrRetrievalBadResponse):
+		log.Printf("Retrieval bad response: %v", err)
+		writeError(w, http.StatusBadGateway, "retrieval_bad_response", "local retrieval service returned an invalid response")
 	case errors.Is(err, services.ErrAIServiceDisabled), errors.Is(err, clients.ErrOllamaUnavailable):
 		log.Printf("AI service unavailable: %v", err)
 		writeError(w, http.StatusServiceUnavailable, "ai_unavailable", "local Ollama assistant is unavailable")
@@ -390,6 +400,22 @@ func (h *Handler) handleAIExplainPulse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp, err := h.ai.ExplainPulse(r.Context(), req.PulseID)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleAIAsk(w http.ResponseWriter, r *http.Request) {
+	if !h.prepareAIPOST(w, r) {
+		return
+	}
+	var req models.AIAskRequest
+	if !decodeStrictJSONBody(w, r, &req) {
+		return
+	}
+	resp, err := h.ai.AskQuestion(r.Context(), req)
 	if err != nil {
 		h.writeServiceError(w, err)
 		return

@@ -1626,7 +1626,7 @@ body {
 
 .ts-ask-tabs {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
   padding: 10px 16px;
   border-bottom: 1px solid var(--border-subtle);
@@ -1856,4 +1856,62 @@ body {
   font-size: 12.5px;
   line-height: 1.45;
   color: var(--text-secondary);
+}
+
+
+.ts-ask-filter-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.ts-ask-sources {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ts-ask-source-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--surface-lowest);
+}
+
+.ts-ask-source-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.ts-ask-source-num {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--accent-primary);
+  flex-shrink: 0;
+}
+
+.ts-ask-source-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+
+.ts-ask-source-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ts-ask-source-id {
+  font-size: 11px;
+  color: var(--text-muted);
 }

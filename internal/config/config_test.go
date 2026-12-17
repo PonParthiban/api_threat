@@ -384,4 +384,29 @@ func TestLoadOllamaConfig_DefaultsOverridesAndValidation(t *testing.T) {
 	if _, err := LoadOllamaConfig("127.0.0.1:8080"); err == nil {
 		t.Fatal("expected error when OLLAMA_NUM_CTX < MinOllamaNumCtx")
 	}
+
+	t.Setenv("RETRIEVAL_URL", "")
+	t.Setenv("RETRIEVAL_TIMEOUT", "")
+	retDef, err := LoadRetrievalConfig()
+	if err != nil {
+		t.Fatalf("LoadRetrievalConfig defaults failed: %v", err)
+	}
+	if retDef.BaseURL != DefaultRetrievalURL || retDef.Timeout != DefaultRetrievalTimeout {
+		t.Fatalf("unexpected retrieval defaults: %+v", retDef)
+	}
+
+	t.Setenv("RETRIEVAL_URL", "http://127.0.0.1:8091/")
+	t.Setenv("RETRIEVAL_TIMEOUT", "8s")
+	retOver, err := LoadRetrievalConfig()
+	if err != nil {
+		t.Fatalf("LoadRetrievalConfig overrides failed: %v", err)
+	}
+	if retOver.BaseURL != "http://127.0.0.1:8091" || retOver.Timeout != 8*time.Second {
+		t.Fatalf("unexpected retrieval overrides: %+v", retOver)
+	}
+
+	t.Setenv("RETRIEVAL_URL", "ftp://127.0.0.1:8090")
+	if _, err := LoadRetrievalConfig(); err == nil {
+		t.Fatal("expected error for invalid RETRIEVAL_URL scheme")
+	}
 }

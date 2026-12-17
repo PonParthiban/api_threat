@@ -705,3 +705,84 @@ func TestHandler_AIEndpointsSecurityConcurrencyAndOffline(t *testing.T) {
 		t.Fatalf("expected /health 200 when Ollama is offline, got %d", wHealth.Code)
 	}
 }
+
+func TestHandler_AIAskEndpointGuardsAndRetrievalDegradation(t *testing.T) {
+	pgSvc := &fakeQueryService{}
+	fakeOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"qwen3.5:4b","done":true,"message":{"role":"assistant","content":"{\"answer\":\"Verified source [1] explains NemesIIS. Fake [5] ignored.\",\"cited_sources\":[1,5],\"caveats\":[]}"}}`))
+	}))
+	defer fakeOllama.Close()
+
+	fakeRetrieval := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"total_candidates":1,"results":[{"pulse_id":"p1","name":"NemesIIS","modified":"2026-12-16T00:00:00Z","snippet":"IIS RCE details","matched_on":["bm25"],"tags":["iis"],"targeted_countries":[],"industries":[],"score":4.2}]}`))
+	}))
+	defer fakeRetrieval.Close()
+
+	ollamaClient, err := clients.NewHTTPOllamaClient(fakeOllama.URL, "qwen3.5:4b", 120*time.Second, "10m", 4096)
+	if err != nil {
+		t.Fatalf("NewHTTPOllamaClient: %v", err)
+	}
+	retClient, err := clients.NewHTTPRetrievalClient(fakeRetrieval.URL, 5*time.Second)
+	if err != nil {
+		t.Fatalf("NewHTTPRetrievalClient: %v", err)
+	}
+	aiSvc := services.NewOllamaAIServiceWithRetrieval(pgSvc, ollamaClient, retClient, "qwen3.5:4b", 120*time.Second, "10m", 4096)
+	router := NewRouterWithAnalyticsAndAI(pgSvc, nil, aiSvc, 120*time.Second, []string{"127.0.0.1:8080"}, nil, false)
+
+	// Require application/json and valid Host/Origin
+	badCT := httptest.NewRequest(http.MethodPost, "/api/v1/ai/ask", strings.NewReader(`{"question":"test"}`))
+	badCT.Host = "127.0.0.1:8080"
+	badCT.Header.Set("Content-Type", "text/plain")
+	wBadCT := httptest.NewRecorder()
+	router.ServeHTTP(wBadCT, badCT)
+	if wBadCT.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for non-JSON Content-Type, got %d", wBadCT.Code)
+	}
+
+	badOrigin := httptest.NewRequest(http.MethodPost, "/api/v1/ai/ask", strings.NewReader(`{"question":"test"}`))
+	badOrigin.Host = "127.0.0.1:8080"
+	badOrigin.Header.Set("Origin", "https://evil.example")
+	badOrigin.Header.Set("Content-Type", "application/json")
+	wBadOrigin := httptest.NewRecorder()
+	router.ServeHTTP(wBadOrigin, badOrigin)
+	if wBadOrigin.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for foreign Origin, got %d", wBadOrigin.Code)
+	}
+
+	// Valid Ask request -> 200 with rejected citation filtered out
+	goodReq := httptest.NewRequest(http.MethodPost, "/api/v1/ai/ask", strings.NewReader(`{"question":"Tell me about NemesIIS"}`))
+	goodReq.Host = "127.0.0.1:8080"
+	goodReq.Header.Set("Origin", "http://127.0.0.1:8080")
+	goodReq.Header.Set("Content-Type", "application/json")
+	wGood := httptest.NewRecorder()
+	router.ServeHTTP(wGood, goodReq)
+	if wGood.Code != http.StatusOK {
+		t.Fatalf("expected valid Ask 200, got %d (%s)", wGood.Code, wGood.Body.String())
+	}
+	var gotAsk models.AIAskResponse
+	if err := json.Unmarshal(wGood.Body.Bytes(), &gotAsk); err != nil {
+		t.Fatalf("decode Ask response: %v", err)
+	}
+	if strings.Contains(gotAsk.Answer, "[5]") || !strings.Contains(gotAsk.Answer, "[1]") || len(gotAsk.CitedSources) != 1 || gotAsk.CitedSources[0] != 1 || len(gotAsk.RejectedCitations) != 1 || gotAsk.RejectedCitations[0] != 5 {
+		t.Fatalf("unexpected Ask citation validation output: %+v", gotAsk)
+	}
+
+	// When Rust retrieval server is down -> /api/v1/ai/ask returns 503 while /health stays 200.
+	fakeRetrieval.Close()
+	rRetDown := httptest.NewRequest(http.MethodPost, "/api/v1/ai/ask", strings.NewReader(`{"question":"Tell me about NemesIIS"}`))
+	rRetDown.Host = "127.0.0.1:8080"
+	rRetDown.Header.Set("Content-Type", "application/json")
+	wRetDown := httptest.NewRecorder()
+	router.ServeHTTP(wRetDown, rRetDown)
+	if wRetDown.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when Rust retrieval down, got %d (%s)", wRetDown.Code, wRetDown.Body.String())
+	}
+
+	wHealth := httptest.NewRecorder()
+	router.ServeHTTP(wHealth, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if wHealth.Code != http.StatusOK {
+		t.Fatalf("expected /health 200 when Rust retrieval is down, got %d", wHealth.Code)
+	}
+}

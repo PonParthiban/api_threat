@@ -62,6 +62,9 @@ const (
 	DefaultOllamaNumCtx    = 4096
 	MinOllamaNumCtx        = 2048
 	MaxOllamaNumCtx        = 32768
+
+	DefaultRetrievalURL     = "http://127.0.0.1:8090"
+	DefaultRetrievalTimeout = 5 * time.Second
 )
 
 // ServerConfig holds validated HTTP server configuration for cmd/server.
@@ -315,6 +318,47 @@ func LoadOllamaConfig(listenAddr string) (OllamaConfig, error) {
 
 	if cfg.NumCtx, err = parseIntRangeEnv("OLLAMA_NUM_CTX", cfg.NumCtx, MinOllamaNumCtx, MaxOllamaNumCtx); err != nil {
 		return OllamaConfig{}, err
+	}
+
+	return cfg, nil
+}
+
+// RetrievalConfig holds validated settings for the local Rust retrieval service.
+type RetrievalConfig struct {
+	BaseURL string
+	Timeout time.Duration
+}
+
+// LoadRetrievalConfig reads and validates local Rust retrieval URL and timeout.
+func LoadRetrievalConfig() (RetrievalConfig, error) {
+	if err := godotenv.Load(); err != nil {
+		log.Println(".env file not found, checking system environment")
+	}
+
+	cfg := RetrievalConfig{
+		BaseURL: DefaultRetrievalURL,
+		Timeout: DefaultRetrievalTimeout,
+	}
+
+	if rawURL := strings.TrimSpace(os.Getenv("RETRIEVAL_URL")); rawURL != "" {
+		parsed, err := url.Parse(rawURL)
+		if err != nil {
+			return RetrievalConfig{}, fmt.Errorf("invalid RETRIEVAL_URL %q: %w", rawURL, err)
+		}
+		if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return RetrievalConfig{}, fmt.Errorf("invalid RETRIEVAL_URL %q: expected http:// or https:// URL with host", rawURL)
+		}
+		if parsed.User != nil {
+			return RetrievalConfig{}, fmt.Errorf("invalid RETRIEVAL_URL %q: embedded userinfo is not allowed", rawURL)
+		}
+		parsed.RawQuery = ""
+		parsed.Fragment = ""
+		cfg.BaseURL = strings.TrimRight(parsed.String(), "/")
+	}
+
+	var err error
+	if cfg.Timeout, err = parsePositiveDuration("RETRIEVAL_TIMEOUT", cfg.Timeout); err != nil {
+		return RetrievalConfig{}, err
 	}
 
 	return cfg, nil

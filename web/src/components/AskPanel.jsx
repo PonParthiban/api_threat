@@ -4,14 +4,17 @@ import {
   Ban,
   Bot,
   Check,
+  ExternalLink,
   Filter,
   Info,
+  MessageSquareText,
   RotateCcw,
   ShieldAlert,
   Sparkles,
   X,
 } from "lucide-react";
 import {
+  aiAskQuestion,
   aiExplainPulse,
   aiSearchFilters,
   fetchAIStatus,
@@ -42,8 +45,9 @@ export function AskPanel({
   screen,
   selectedPulseId,
   onApplyFilters,
+  onSelectPulse,
 }) {
-  const [tab, setTab] = useState(screen === "pulse-detail" ? "explain" : "search");
+  const [tab, setTab] = useState(screen === "pulse-detail" ? "explain" : "ask");
   const [aiStatus, setAiStatus] = useState(INITIAL_AI_STATUS);
   const [filterOptions, setFilterOptions] = useState({
     tags: [],
@@ -51,6 +55,16 @@ export function AskPanel({
     industries: [],
     indicator_types: [],
   });
+
+  // Grounded Ask (RAG) state
+  const [askQuestion, setAskQuestion] = useState("");
+  const [askCountry, setAskCountry] = useState("");
+  const [askIndustry, setAskIndustry] = useState("");
+  const [askFrom, setAskFrom] = useState("");
+  const [askTo, setAskTo] = useState("");
+  const [askLoading, setAskLoading] = useState(false);
+  const [askError, setAskError] = useState("");
+  const [askResult, setAskResult] = useState(null);
 
   // Search state
   const [question, setQuestion] = useState("");
@@ -71,8 +85,8 @@ export function AskPanel({
   useEffect(() => {
     if (screen === "pulse-detail" && selectedPulseId) {
       setTab("explain");
-    } else if (screen === "pulses") {
-      setTab("search");
+    } else if (screen === "pulses" && tab === "explain") {
+      setTab("ask");
     }
   }, [screen, selectedPulseId]);
 
@@ -234,11 +248,65 @@ export function AskPanel({
     }
   }
 
+  async function handleSubmitAsk(e) {
+    e.preventDefault();
+    const trimmed = askQuestion.trim();
+    if (!trimmed || askLoading || searchLoading || explainLoading) return;
+
+    if (activeAbortRef.current) {
+      cancelReasonRef.current = "replaced";
+      activeAbortRef.current.abort();
+    }
+
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+    cancelReasonRef.current = "";
+
+    const timeoutMs = computeBrowserAITimeoutMs(aiStatus.timeout_seconds);
+    const timer = window.setTimeout(() => {
+      cancelReasonRef.current = "timeout";
+      controller.abort();
+    }, timeoutMs);
+
+    setAskLoading(true);
+    setAskError("");
+
+    try {
+      const resp = await aiAskQuestion({
+        question: trimmed,
+        country: askCountry,
+        industry: askIndustry,
+        modifiedFrom: askFrom,
+        modifiedTo: askTo,
+        signal: controller.signal,
+      });
+      setAskResult(resp);
+    } catch (err) {
+      if (err.name === "AbortError") {
+        if (cancelReasonRef.current === "timeout") {
+          setAskError(
+            `Browser waited ${Math.round(timeoutMs / 1000)}s and timed out before Ollama finished.`,
+          );
+        } else {
+          setAskError("Ask request cancelled.");
+        }
+      } else {
+        setAskError(err.message || "Ask request failed.");
+      }
+    } finally {
+      window.clearTimeout(timer);
+      if (activeAbortRef.current === controller) {
+        activeAbortRef.current = null;
+      }
+      setAskLoading(false);
+    }
+  }
+
   const editableChips = buildEditableDraftChips(draftFilters);
   const unusedDefs = DRAFT_FIELD_DEFS.filter(
     (def) => !String(draftFilters[def.key] || "").trim(),
   );
-  const isBusy = searchLoading || explainLoading;
+  const isBusy = askLoading || searchLoading || explainLoading;
 
   return (
     <>
@@ -283,12 +351,22 @@ export function AskPanel({
           <button
             type="button"
             role="tab"
+            aria-selected={tab === "ask"}
+            className={tab === "ask" ? "ts-ask-tab ts-ask-tab-active" : "ts-ask-tab"}
+            onClick={() => setTab("ask")}
+          >
+            <MessageSquareText size={13} aria-hidden="true" />
+            <span>Ask</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={tab === "search"}
             className={tab === "search" ? "ts-ask-tab ts-ask-tab-active" : "ts-ask-tab"}
             onClick={() => setTab("search")}
           >
             <Filter size={13} aria-hidden="true" />
-            <span>Filter Search</span>
+            <span>Search</span>
           </button>
           <button
             type="button"
@@ -298,7 +376,7 @@ export function AskPanel({
             onClick={() => setTab("explain")}
           >
             <ShieldAlert size={13} aria-hidden="true" />
-            <span>Explain Pulse</span>
+            <span>Explain</span>
           </button>
         </div>
 
@@ -307,6 +385,174 @@ export function AskPanel({
             <div className="ts-empty-box">
               Local AI assistant is disabled in server configuration. ThreatScope continues
               to operate normally without it.
+            </div>
+          )}
+
+          {tab === "ask" && (
+            <div className="ts-ask-section" role="tabpanel" aria-label="Grounded Threat Q&A">
+              <p className="ts-ask-help">
+                Ask questions about collected pulses, CVEs, ATT&CK IDs, or defanged IOCs.
+                Answers cite only retrieved pulses from the local index.
+              </p>
+
+              <form className="ts-ask-form" onSubmit={handleSubmitAsk}>
+                <label className="ts-field-label" htmlFor="ask-rag-question">
+                  Question
+                </label>
+                <textarea
+                  id="ask-rag-question"
+                  className="ts-textarea"
+                  rows={3}
+                  maxLength={400}
+                  value={askQuestion}
+                  onChange={(e) => setAskQuestion(e.target.value)}
+                  placeholder="e.g. Which pulses mention CVE-2026-142748 or 185[.]87[.]255[.]214?"
+                  disabled={isBusy}
+                />
+
+                <div className="ts-ask-filter-grid">
+                  <select
+                    className="ts-select ts-select-compact"
+                    aria-label="Filter Ask by Country"
+                    value={askCountry}
+                    onChange={(e) => setAskCountry(e.target.value)}
+                    disabled={isBusy}
+                  >
+                    <option value="">All countries</option>
+                    {filterOptions.countries.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.value} ({opt.count})
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    className="ts-select ts-select-compact"
+                    aria-label="Filter Ask by Industry"
+                    value={askIndustry}
+                    onChange={(e) => setAskIndustry(e.target.value)}
+                    disabled={isBusy}
+                  >
+                    <option value="">All industries</option>
+                    {filterOptions.industries.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.value} ({opt.count})
+                      </option>
+                    ))}
+                  </select>
+
+                  <input
+                    type="date"
+                    className="ts-input ts-input-compact ts-mono"
+                    aria-label="Filter Ask modified from date"
+                    value={askFrom}
+                    onChange={(e) => setAskFrom(e.target.value)}
+                    disabled={isBusy}
+                  />
+                  <input
+                    type="date"
+                    className="ts-input ts-input-compact ts-mono"
+                    aria-label="Filter Ask modified to date"
+                    value={askTo}
+                    onChange={(e) => setAskTo(e.target.value)}
+                    disabled={isBusy}
+                  />
+                </div>
+
+                <div className="ts-ask-actions">
+                  <button
+                    type="submit"
+                    className="ts-btn ts-btn-primary"
+                    disabled={isBusy || !askQuestion.trim()}
+                  >
+                    <Sparkles size={14} aria-hidden="true" />
+                    <span>{askLoading ? "Retrieving & Answering..." : "Ask ThreatScope"}</span>
+                  </button>
+
+                  {askLoading && (
+                    <button
+                      type="button"
+                      className="ts-btn ts-btn-danger"
+                      onClick={handleCancelInFlight}
+                    >
+                      <Ban size={13} aria-hidden="true" />
+                      <span>Cancel</span>
+                    </button>
+                  )}
+                </div>
+              </form>
+
+              {askError && (
+                <div className="ts-error-box" role="alert">
+                  <AlertCircle size={15} aria-hidden="true" />
+                  <span>{askError}</span>
+                </div>
+              )}
+
+              {askResult && (
+                <div className="ts-ask-result-box">
+                  <div className="ts-ask-result-head">
+                    <span className="ts-ai-badge">
+                      <Bot size={11} aria-hidden="true" />
+                      <span>
+                        {askResult.no_results
+                          ? "No matching pulses"
+                          : `AI-generated · ${askResult.model || aiStatus.model}`}
+                      </span>
+                    </span>
+                  </div>
+
+                  <p className="ts-ask-text">{askResult.answer}</p>
+
+                  {Array.isArray(askResult.sources) && askResult.sources.length > 0 && (
+                    <div className="ts-ask-block">
+                      <h3 className="ts-ask-block-title">Sources</h3>
+                      <div className="ts-ask-sources">
+                        {askResult.sources.map((src) => (
+                          <div key={src.pulse_id} className="ts-ask-source-card">
+                            <div className="ts-ask-source-head">
+                              <span className="ts-ask-source-num ts-mono">
+                                [{src.source_number}]
+                              </span>
+                              <span className="ts-ask-source-name">{src.name}</span>
+                              {src.cited && <span className="ts-ai-badge">Cited</span>}
+                            </div>
+
+                            {src.snippet && <p className="ts-ask-note">{src.snippet}</p>}
+
+                            <div className="ts-ask-source-foot">
+                              <span className="ts-mono ts-ask-source-id">{src.pulse_id}</span>
+                              <button
+                                type="button"
+                                className="ts-btn ts-btn-compact"
+                                onClick={() => {
+                                  if (onSelectPulse) {
+                                    onSelectPulse(src.pulse_id);
+                                  }
+                                }}
+                              >
+                                <ExternalLink size={12} aria-hidden="true" />
+                                <span>Inspect Pulse</span>
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {Array.isArray(askResult.caveats) && askResult.caveats.length > 0 && (
+                    <div className="ts-ask-block">
+                      <h3 className="ts-ask-block-title">Notes</h3>
+                      <ul className="ts-ask-list">
+                        {askResult.caveats.map((cav, idx) => (
+                          <li key={idx}>{cav}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

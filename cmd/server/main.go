@@ -64,6 +64,19 @@ func main() {
 	}
 	analyticsService := services.NewClickHouseQueryService(analyticsReader, analyticsCfg.QueryTimeout)
 
+	var retrievalClient clients.RetrievalClient
+	retCfg, retErr := config.LoadRetrievalConfig()
+	if retErr != nil {
+		log.Printf("Retrieval configuration invalid (Ask RAG disabled): %v", retErr)
+	} else {
+		rc, rcErr := clients.NewHTTPRetrievalClient(retCfg.BaseURL, retCfg.Timeout)
+		if rcErr != nil {
+			log.Printf("Retrieval client init failed (Ask RAG disabled): %v", rcErr)
+		} else {
+			retrievalClient = rc
+		}
+	}
+
 	var aiService services.AIService
 	ollamaCfg, err := config.LoadOllamaConfig(cfg.ListenAddr)
 	if err != nil {
@@ -79,9 +92,10 @@ func main() {
 		if clientErr != nil {
 			log.Printf("Ollama client init failed (Ask ThreatScope disabled): %v", clientErr)
 		} else {
-			aiService = services.NewOllamaAIService(
+			aiService = services.NewOllamaAIServiceWithRetrieval(
 				queryService,
 				ollamaClient,
+				retrievalClient,
 				ollamaCfg.Model,
 				ollamaCfg.Timeout,
 				ollamaCfg.KeepAlive,

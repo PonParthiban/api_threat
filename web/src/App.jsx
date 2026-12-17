@@ -1473,6 +1473,7 @@ export default function App() {
             screen={screen}
             selectedPulseId={selectedPulseId}
             onApplyFilters={handleApplyAskFilters}
+            onSelectPulse={(id) => openPulseDetail(id, screen === "pulse-detail" ? returnScreen : screen)}
           />
         </div>
       </div>

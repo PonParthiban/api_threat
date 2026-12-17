@@ -165,3 +165,24 @@ export function aiSearchFilters({ question, signal }) {
 export function aiExplainPulse({ pulseId, signal }) {
   return postJSON("/api/v1/ai/explain-pulse", { pulse_id: pulseId }, signal);
 }
+
+export function aiAskQuestion({
+  question,
+  country = "",
+  industry = "",
+  modifiedFrom = "",
+  modifiedTo = "",
+  signal,
+}) {
+  return postJSON(
+    "/api/v1/ai/ask",
+    {
+      question,
+      country,
+      industry,
+      modified_from: modifiedFrom,
+      modified_to: modifiedTo,
+    },
+    signal,
+  );
+}

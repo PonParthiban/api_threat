@@ -1,0 +1,12 @@
+[package]
+name = "threatscope-retrieval"
+version = "0.1.0"
+edition = "2024"
+description = "Read-only BM25 + exact IOC/CVE/ATT&CK retrieval service for ThreatScope"
+
+[dependencies]
+axum = "=0.8.9"
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = { version = "=1.0.154" }
+tokio = { version = "=1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-postgres = "=0.7.18"
