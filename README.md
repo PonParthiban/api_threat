@@ -1,6 +1,6 @@
-# AlienVault OTX Collector & Read-Only Dashboard
+# ThreatScope — Threat Intelligence Dashboard
 
-Go + PostgreSQL collector for AlienVault OTX subscribed pulses, paired with a read-only `net/http` REST API and embedded React dashboard.
+Go + PostgreSQL collector for AlienVault OTX subscribed pulses, paired with a read-only `net/http` REST API, ClickHouse analytics, and the ThreatScope React dashboard.
 
 ## Prerequisites
 

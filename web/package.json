@@ -9,6 +9,10 @@
     "preview": "vite preview --host 127.0.0.1 --port 5174"
   },
   "dependencies": {
+    "@fontsource/geist": "^5.3.1",
+    "@fontsource/geist-mono": "^5.3.1",
+    "@fontsource/space-grotesk": "^5.3.1",
+    "lucide-react": "^1.93.0",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
