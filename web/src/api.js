@@ -51,9 +51,22 @@ export function fetchPulses({ limit = 20, offset = 0, filters = {}, signal }) {
   if (filters.country) params.set("country", filters.country);
   if (filters.industry) params.set("industry", filters.industry);
   if (filters.indicatorType) params.set("indicator_type", filters.indicatorType);
+  if (filters.malware) params.set("malware", filters.malware);
+  if (filters.cve) params.set("cve", filters.cve);
+  if (filters.attackId) params.set("attack_id", filters.attackId);
+  if (filters.severity) params.set("severity", filters.severity);
+  if (filters.author) params.set("author", filters.author);
   if (filters.modifiedFrom) params.set("modified_from", filters.modifiedFrom);
   if (filters.modifiedTo) params.set("modified_to", filters.modifiedTo);
   return requestJSON(`/api/v1/pulses?${params.toString()}`, signal);
+}
+
+export function fetchRelatedPulses(pulseId, { limit = 5, signal }) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  return requestJSON(
+    `/api/v1/pulses/${encodeURIComponent(pulseId)}/related?${params.toString()}`,
+    signal,
+  );
 }
 
 export function fetchPulseFilters(signal) {
@@ -62,6 +75,10 @@ export function fetchPulseFilters(signal) {
 
 export function fetchPulse(pulseId, signal) {
   return requestJSON(`/api/v1/pulses/${encodeURIComponent(pulseId)}`, signal);
+}
+
+export function fetchPulseTimeline(pulseId, signal) {
+  return requestJSON(`/api/v1/pulses/${encodeURIComponent(pulseId)}/timeline`, signal);
 }
 
 export function fetchPulseIndicators(pulseId, { limit = 20, offset = 0, signal }) {
@@ -119,6 +136,38 @@ export function fetchTopIndustries({ days = 30, limit = 10, signal }) {
     limit: String(limit),
   });
   return requestJSON(`/api/v1/analytics/industries?${params.toString()}`, signal);
+}
+
+export function fetchCVETrends({ days = 30, limit = 10, signal }) {
+  const params = new URLSearchParams({
+    days: String(days),
+    limit: String(limit),
+  });
+  return requestJSON(`/api/v1/analytics/cve-trends?${params.toString()}`, signal);
+}
+
+export function fetchMitreAttackAnalytics({ days = 30, limit = 10, signal }) {
+  const params = new URLSearchParams({
+    days: String(days),
+    limit: String(limit),
+  });
+  return requestJSON(`/api/v1/analytics/mitre-attack?${params.toString()}`, signal);
+}
+
+export function fetchIOCActivity({ days = 30, limit = 10, signal }) {
+  const params = new URLSearchParams({
+    days: String(days),
+    limit: String(limit),
+  });
+  return requestJSON(`/api/v1/analytics/ioc-activity?${params.toString()}`, signal);
+}
+
+export function fetchThreatCorrelations({ days = 30, limit = 10, signal }) {
+  const params = new URLSearchParams({
+    days: String(days),
+    limit: String(limit),
+  });
+  return requestJSON(`/api/v1/analytics/correlations?${params.toString()}`, signal);
 }
 
 async function postJSON(url, body, signal) {

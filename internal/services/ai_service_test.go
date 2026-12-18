@@ -44,6 +44,12 @@ func (f *fakeQueryServiceForAI) ListPulseIndicators(context.Context, string, int
 func (f *fakeQueryServiceForAI) LookupIndicator(context.Context, string, int, int) (models.IndicatorLookupResponse, error) {
 	return models.IndicatorLookupResponse{}, nil
 }
+func (f *fakeQueryServiceForAI) GetRelatedPulses(context.Context, string, int) (models.RelatedPulsesResponse, error) {
+	return models.RelatedPulsesResponse{}, nil
+}
+func (f *fakeQueryServiceForAI) GetPulseTimeline(context.Context, string) (models.PulseTimelineResponse, error) {
+	return models.PulseTimelineResponse{}, nil
+}
 
 type fakeOllamaClient struct {
 	fn func(ctx context.Context, systemPrompt, userPrompt string, schema json.RawMessage) (string, error)

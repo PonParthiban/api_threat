@@ -388,3 +388,313 @@ func TestIntegration_PulseQueryRepository_KeywordSearch(t *testing.T) {
 		t.Fatalf("expected only pDescID for Search+Tag, got total=%d rows=%+v", combTotal, combRows)
 	}
 }
+
+func TestIntegration_SeveritySQLConsistencyAndNewFiltersAndRelatedPulses(t *testing.T) {
+	pool := openTestPool(t)
+	writeRepo := NewPulseRepository(pool)
+	queryRepo := NewPulseQueryRepository(pool)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	pUnk := "enh-unk-" + suffix
+	pRedOnly := "enh-red-unk-" + suffix
+	pLow := "enh-low-" + suffix
+	pLowRedTLP := "enh-low-red-" + suffix
+	pMed := "enh-med-" + suffix
+	pHigh := "enh-high-" + suffix
+	pCrit := "enh-crit-" + suffix
+	pSib := "enh-sib-" + suffix
+	pSoftDelOnly := "enh-sdel-" + suffix
+	for _, id := range []string{pUnk, pRedOnly, pLow, pLowRedTLP, pMed, pHigh, pCrit, pSib, pSoftDelOnly} {
+		cleanupTestPulse(t, pool, id)
+	}
+
+	// Seed pulses across all 5 severity classes + TLP-invariance pairs + overlap test pulses.
+	seeds := []models.Pulse{
+		{
+			ID:         pUnk,
+			Name:       "General feed note",
+			AuthorName: "SensorA",
+			TLP:        "white",
+			Modified:   "2026-04-01T10:00:00Z",
+		},
+		{
+			ID:         pRedOnly,
+			Name:       "Restricted sharing note with no threat signals",
+			AuthorName: "SensorA",
+			TLP:        "red",
+			Modified:   "2026-04-01T11:00:00Z",
+		},
+		{
+			ID:         pLow,
+			Name:       "Routine scan note",
+			AuthorName: "SensorA",
+			TLP:        "white",
+			AttackIDs:  []string{"T1082"},
+			Modified:   "2026-04-02T10:00:00Z",
+		},
+		{
+			ID:         pLowRedTLP,
+			Name:       "Routine scan note",
+			AuthorName: "SensorA",
+			TLP:        "red",
+			AttackIDs:  []string{"T1082"},
+			Modified:   "2026-04-02T11:00:00Z",
+		},
+		{
+			ID:              pMed,
+			Name:            "Trojan analysis",
+			AuthorName:      "AnalystOne",
+			TLP:             "white",
+			MalwareFamilies: []string{"RedLine"},
+			AttackIDs:       []string{"T1059"},
+			Modified:        "2026-04-03T10:00:00Z",
+		},
+		{
+			ID:              pHigh,
+			Name:            "Ransomware alert",
+			AuthorName:      "AnalystOne",
+			TLP:             "amber+strict",
+			MalwareFamilies: []string{"LockBit"},
+			AttackIDs:       []string{"T1486"},
+			Modified:        "2026-04-04T10:00:00Z",
+		},
+		{
+			ID:              pCrit,
+			Name:            "Zero-day worm campaign CVE-2026-142748",
+			AuthorName:      "ThreatTeam",
+			TLP:             "red",
+			Adversary:       "GroupX",
+			Tags:            []string{"cve-2026-142748", "worm"},
+			MalwareFamilies: []string{"Cobalt Strike", "Mimikatz", "ShadowPad"},
+			AttackIDs: []string{
+				"T1001", "T1003", "T1005", "T1018", "T1021",
+				"T1027", "T1033", "T1046", "T1047", "T1053",
+				"T1059", "T1070", "T1071", "T1082", "T1105",
+			},
+			Modified: "2026-04-05T10:00:00Z",
+			Indicators: []models.Indicator{
+				{ID: 8101, Indicator: "203.0.113.55", Type: "IPv4", IsActive: 1, Created: "2026-04-05T10:00:00Z"},
+				{ID: 8102, Indicator: "CVE-2026-142748", Type: "CVE", IsActive: 1, Created: "2026-04-05T10:00:00Z"},
+				{ID: 8103, Indicator: "removed.only.invalid", Type: "domain", IsActive: 1, Created: "2026-04-05T10:00:00Z"},
+			},
+		},
+		{
+			ID:              pSib,
+			Name:            "Follow-up telemetry on shared infrastructure",
+			AuthorName:      "ThreatTeam",
+			TLP:             "amber",
+			Tags:            []string{"CVE-2026-142748"},
+			MalwareFamilies: []string{"cobalt strike"},
+			AttackIDs:       []string{"t1059"},
+			Modified:        "2026-04-06T10:00:00Z",
+			Indicators: []models.Indicator{
+				{ID: 8201, Indicator: "203.0.113.55", Type: "IPv4", IsActive: 1, Created: "2026-04-06T10:00:00Z"},
+			},
+		},
+		{
+			ID:       pSoftDelOnly,
+			Name:     "Soft deleted overlap only",
+			TLP:      "white",
+			Modified: "2026-04-07T10:00:00Z",
+			Indicators: []models.Indicator{
+				{ID: 8301, Indicator: "removed.only.invalid", Type: "domain", IsActive: 1, Created: "2026-04-07T10:00:00Z"},
+			},
+		},
+	}
+
+	for _, pulse := range seeds {
+		if err := writeRepo.SavePulseWithIndicators(ctx, pulse); err != nil {
+			t.Fatalf("seed pulse %s failed: %v", pulse.ID, err)
+		}
+	}
+	// Soft-delete indicator 8103 on pCrit so pSoftDelOnly shares NO active IOCs.
+	if _, err := pool.Exec(ctx, `UPDATE public.indicators SET removed_at = NOW() WHERE pulse_id = $1 AND id = 8103`, pCrit); err != nil {
+		t.Fatalf("soft-delete indicator failed: %v", err)
+	}
+
+	// Verify 100% SQL vs Go severity parity for all 5 levels and TLP independence in SQL.
+	for _, want := range []struct {
+		level       string
+		expectedIDs []string
+	}{
+		{models.SeverityUnknown, []string{pUnk, pRedOnly}},
+		{models.SeverityLow, []string{pLow, pLowRedTLP}},
+		{models.SeverityMedium, []string{pMed}},
+		{models.SeverityHigh, []string{pHigh}},
+		{models.SeverityCritical, []string{pCrit}},
+	} {
+		rows, total, err := queryRepo.ListPulses(ctx, models.PulseFilterParams{Severity: want.level}, 20, 0)
+		if err != nil {
+			t.Fatalf("ListPulses severity=%s failed: %v", want.level, err)
+		}
+		byID := make(map[string]models.PulseRecord, len(rows))
+		for _, rec := range rows {
+			expectedGo := models.ClassifyPulseSeverity(rec)
+			if rec.Severity != want.level || rec.Severity != expectedGo.Severity || rec.SeverityScore != expectedGo.Score {
+				t.Fatalf("SQL/Go severity mismatch for %s: SQL=%s Go=%+v", rec.ID, rec.Severity, expectedGo)
+			}
+			byID[rec.ID] = rec
+		}
+		if total < len(want.expectedIDs) {
+			t.Fatalf("expected at least %d rows for SQL filter severity=%s, got total=%d rows=%+v", len(want.expectedIDs), want.level, total, rows)
+		}
+		for _, expID := range want.expectedIDs {
+			if _, ok := byID[expID]; !ok {
+				t.Fatalf("expected %s in SQL filter severity=%s, got rows=%+v", expID, want.level, rows)
+			}
+		}
+		if want.level == models.SeverityLow {
+			if byID[pLow].SeverityScore != byID[pLowRedTLP].SeverityScore {
+				t.Fatalf("expected identical SQL/Go score across white/red TLP: white=%d red=%d", byID[pLow].SeverityScore, byID[pLowRedTLP].SeverityScore)
+			}
+		}
+	}
+
+	// Verify malware, CVE, ATT&CK, author filters and option counts.
+	rows, total, err := queryRepo.ListPulses(ctx, models.PulseFilterParams{
+		Malware:  "COBALT STRIKE",
+		CVE:      "cve-2026-142748",
+		AttackID: "t1059",
+		Author:   "threatteam",
+	}, 20, 0)
+	if err != nil {
+		t.Fatalf("ListPulses combined new filters failed: %v", err)
+	}
+	if total != 2 || len(rows) != 2 {
+		t.Fatalf("expected pCrit and pSib (2 rows), got total=%d rows=%+v", total, rows)
+	}
+
+	opts, err := queryRepo.GetPulseFilterOptions(ctx)
+	if err != nil {
+		t.Fatalf("GetPulseFilterOptions failed: %v", err)
+	}
+	if len(opts.Severities) != 5 || len(opts.MalwareFamilies) == 0 || len(opts.CVEs) == 0 || len(opts.AttackIDs) == 0 || len(opts.Authors) == 0 {
+		t.Fatalf("expected populated new filter option slices, got %+v", opts)
+	}
+
+	// Verify Related Pulses excludes self, excludes soft-deleted IOC overlap, and explains exact shared signals.
+	related, err := queryRepo.FindRelatedPulses(ctx, pCrit, 5)
+	if err != nil {
+		t.Fatalf("FindRelatedPulses failed: %v", err)
+	}
+	var sibMatch *models.RelatedPulseMatch
+	for i := range related {
+		if related[i].Pulse.ID == pCrit {
+			t.Fatalf("FindRelatedPulses must exclude queried pulse %s itself", pCrit)
+		}
+		if related[i].Pulse.ID == pSoftDelOnly {
+			t.Fatalf("FindRelatedPulses must ignore soft-deleted IOC overlap (%s)", pSoftDelOnly)
+		}
+		if related[i].Pulse.ID == pSib {
+			sibMatch = &related[i]
+		}
+	}
+	if sibMatch == nil {
+		t.Fatalf("expected pSib in related pulses for pCrit, got %+v", related)
+	}
+	if sibMatch.SharedIOCCount != 1 || len(sibMatch.SharedMalware) != 1 || len(sibMatch.SharedCVEs) != 1 || len(sibMatch.SharedAttackIDs) != 1 || len(sibMatch.Reasons) < 4 {
+		t.Fatalf("expected detailed shared IOC/malware/CVE/ATT&CK reasons on pSib match, got %+v", sibMatch)
+	}
+}
+
+func TestIntegration_IndicatorSummaryAndPulseTimeline(t *testing.T) {
+	pool := openTestPool(t)
+	writeRepo := NewPulseRepository(pool)
+	queryRepo := NewPulseQueryRepository(pool)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	p1 := "enh3-tl1-" + suffix
+	p2 := "enh3-tl2-" + suffix
+	pNull := "enh3-null-" + suffix
+	for _, id := range []string{p1, p2, pNull} {
+		cleanupTestPulse(t, pool, id)
+	}
+
+	iocShared := "timeline-shared-" + suffix + ".invalid"
+	if err := writeRepo.SavePulseWithIndicators(ctx, models.Pulse{
+		ID:       p1,
+		Name:     "Timeline One",
+		TLP:      "white",
+		Created:  "2026-03-01T08:00:00Z",
+		Modified: "2026-03-10T12:00:00Z",
+		Indicators: []models.Indicator{
+			{ID: 9101, Indicator: iocShared, Type: "domain", IsActive: 1, Created: "2026-03-02T10:00:00Z"},
+			{ID: 9102, Indicator: "later-" + suffix + ".invalid", Type: "domain", IsActive: 1, Created: "2026-03-05T15:00:00Z"},
+			{ID: 9103, Indicator: "no-ts-" + suffix + ".invalid", Type: "domain", IsActive: 1, Created: ""},
+			{ID: 9104, Indicator: "soft-del-" + suffix + ".invalid", Type: "domain", IsActive: 1, Created: "2026-03-08T00:00:00Z"},
+		},
+	}); err != nil {
+		t.Fatalf("save p1: %v", err)
+	}
+	if err := writeRepo.SavePulseWithIndicators(ctx, models.Pulse{
+		ID:       p2,
+		Name:     "Timeline Two",
+		TLP:      "green",
+		Created:  "2026-03-12T00:00:00Z",
+		Modified: "2026-03-14T00:00:00Z",
+		Indicators: []models.Indicator{
+			{ID: 9201, Indicator: iocShared, Type: "domain", IsActive: 1, Created: "2026-03-12T09:00:00Z"},
+		},
+	}); err != nil {
+		t.Fatalf("save p2: %v", err)
+	}
+	if err := writeRepo.SavePulseWithIndicators(ctx, models.Pulse{
+		ID:   pNull,
+		Name: "Pulse Without Timestamps",
+		TLP:  "white",
+	}); err != nil {
+		t.Fatalf("save pNull: %v", err)
+	}
+
+	// Soft-delete 9104 so it never appears in active timeline stats.
+	if _, err := pool.Exec(ctx, `UPDATE public.indicators SET removed_at = NOW() WHERE pulse_id = $1 AND id = 9104`, p1); err != nil {
+		t.Fatalf("soft-delete 9104 failed: %v", err)
+	}
+
+	// 1. Cross-pulse IOC summary captures exact first_seen, last_seen, and distinct pulse count.
+	sum, err := queryRepo.GetIndicatorSummary(ctx, iocShared)
+	if err != nil {
+		t.Fatalf("GetIndicatorSummary failed: %v", err)
+	}
+	if sum.DistinctPulses != 2 || sum.TimestampSource != "indicator" || sum.FirstSeen == nil || sum.LastSeen == nil {
+		t.Fatalf("unexpected indicator summary: %+v", sum)
+	}
+	if !sum.FirstSeen.UTC().Equal(time.Date(2026, 3, 2, 10, 0, 0, 0, time.UTC)) || !sum.LastSeen.UTC().Equal(time.Date(2026, 3, 12, 9, 0, 0, 0, time.UTC)) {
+		t.Fatalf("unexpected first/last seen range: first=%v last=%v", sum.FirstSeen, sum.LastSeen)
+	}
+
+	// 2. Pulse timeline sorts events chronologically, excludes soft-deleted IOC, and reports missing indicator timestamps.
+	tl, err := queryRepo.GetPulseTimeline(ctx, p1)
+	if err != nil {
+		t.Fatalf("GetPulseTimeline(p1) failed: %v", err)
+	}
+	if tl.TotalActiveIndicators != 3 || tl.IndicatorsWithTimestamp != 2 || tl.IndicatorsMissingTimestamp != 1 {
+		t.Fatalf("unexpected timeline indicator counts (3 total, 2 timestamped, 1 missing): %+v", tl)
+	}
+	if len(tl.Events) != 4 {
+		t.Fatalf("expected 4 chronological events (created, 03-02, 03-05, modified), got %d: %+v", len(tl.Events), tl.Events)
+	}
+	for i := 1; i < len(tl.Events); i++ {
+		if tl.Events[i].Timestamp.Before(*tl.Events[i-1].Timestamp) {
+			t.Fatalf("timeline events not sorted chronologically: %+v", tl.Events)
+		}
+	}
+
+	// 3. Missing pulse timestamps must NEVER be fabricated.
+	tlNull, err := queryRepo.GetPulseTimeline(ctx, pNull)
+	if err != nil {
+		t.Fatalf("GetPulseTimeline(pNull) failed: %v", err)
+	}
+	if tlNull.PulseCreated != nil || tlNull.PulseModified != nil || len(tlNull.Events) != 0 || len(tlNull.MissingTimestamps) != 2 {
+		t.Fatalf("expected empty events and 2 missing timestamp notes for pNull, got %+v", tlNull)
+	}
+	if _, err := queryRepo.GetPulseTimeline(ctx, "does-not-exist-"+suffix); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unknown pulse timeline, got %v", err)
+	}
+}

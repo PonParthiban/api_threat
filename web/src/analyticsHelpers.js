@@ -44,3 +44,46 @@ export function computeAnalyticsKPIs({ timeline, indicatorTypes, malwareFamilies
     topMalware,
   };
 }
+
+export function summarizeIOCLifecycle(iocActivity) {
+  const distinct = Number(iocActivity?.distinct_active_count || 0);
+  const newlyObserved = Number(iocActivity?.newly_observed_count || 0);
+  const recurring = Number(iocActivity?.recurring_count || 0);
+  const singlePulse = Number(iocActivity?.single_pulse_count || 0);
+  const inactiveSoftDeleted = Number(iocActivity?.inactive_soft_deleted || 0);
+
+  const pct = (part, whole) => (whole > 0 ? Math.round((part / whole) * 100) : 0);
+
+  return {
+    distinct,
+    newlyObserved,
+    recurring,
+    singlePulse,
+    inactiveSoftDeleted,
+    newlyObservedPct: pct(newlyObserved, distinct),
+    recurringPct: pct(recurring, distinct),
+    singlePulsePct: pct(singlePulse, distinct),
+  };
+}
+
+export function formatCorrelationSignals(pair) {
+  if (!pair) return [];
+  const signals = [];
+  if (pair.shared_ioc_count > 0) {
+    signals.push(`${pair.shared_ioc_count} shared IOC${pair.shared_ioc_count === 1 ? "" : "s"}`);
+  }
+  if (pair.shared_malware_count > 0) {
+    signals.push(
+      `${pair.shared_malware_count} malware (${(pair.shared_malware || []).join(", ")})`,
+    );
+  }
+  if (pair.shared_cve_count > 0) {
+    signals.push(`${pair.shared_cve_count} CVE${pair.shared_cve_count === 1 ? "" : "s"} (${(pair.shared_cves || []).join(", ")})`);
+  }
+  if (pair.shared_attack_count > 0) {
+    signals.push(
+      `${pair.shared_attack_count} ATT&CK (${(pair.shared_attack_ids || []).join(", ")})`,
+    );
+  }
+  return signals;
+}

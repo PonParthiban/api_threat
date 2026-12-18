@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
+	"time"
 
 	"alienvault-collector/internal/models"
 
@@ -30,6 +32,9 @@ type PulseQueryRepository interface {
 	GetPulseFilterOptions(ctx context.Context) (models.PulseFilterOptions, error)
 	ListPulseIndicators(ctx context.Context, pulseID string, limit, offset int) ([]models.IndicatorRecord, int, error)
 	FindPulsesByIndicatorValue(ctx context.Context, value string, limit, offset int) ([]models.IndicatorPulseMatch, int, error)
+	GetIndicatorSummary(ctx context.Context, value string) (models.IndicatorLookupSummary, error)
+	GetPulseTimeline(ctx context.Context, pulseID string) (models.PulseTimelineResponse, error)
+	FindRelatedPulses(ctx context.Context, pulseID string, limit int) ([]models.RelatedPulseMatch, error)
 }
 
 // PostgresPulseQueryRepository executes parameterized read-only queries against PostgreSQL.
@@ -225,19 +230,44 @@ func (r *PostgresPulseQueryRepository) GetPulseFilterOptions(ctx context.Context
 	if err != nil {
 		return models.PulseFilterOptions{}, err
 	}
+	malware, err := r.queryArrayFilterOptions(ctx, "malware_families")
+	if err != nil {
+		return models.PulseFilterOptions{}, err
+	}
+	cves, err := r.queryCVEFilterOptions(ctx)
+	if err != nil {
+		return models.PulseFilterOptions{}, err
+	}
+	attackIDs, err := r.queryAttackIDFilterOptions(ctx)
+	if err != nil {
+		return models.PulseFilterOptions{}, err
+	}
+	severities, err := r.querySeverityOptions(ctx)
+	if err != nil {
+		return models.PulseFilterOptions{}, err
+	}
+	authors, err := r.queryAuthorOptions(ctx)
+	if err != nil {
+		return models.PulseFilterOptions{}, err
+	}
 
 	return models.PulseFilterOptions{
-		Tags:           tags,
-		Countries:      countries,
-		Industries:     industries,
-		IndicatorTypes: indTypes,
+		Tags:            tags,
+		Countries:       countries,
+		Industries:      industries,
+		IndicatorTypes:  indTypes,
+		MalwareFamilies: malware,
+		CVEs:            cves,
+		AttackIDs:       attackIDs,
+		Severities:      severities,
+		Authors:         authors,
 	}, nil
 }
 
 func (r *PostgresPulseQueryRepository) queryArrayFilterOptions(ctx context.Context, column string) ([]models.FilterOption, error) {
 	// Whitelist allowed column names so query construction never interpolates user input.
 	switch column {
-	case "tags", "targeted_countries", "industries":
+	case "tags", "targeted_countries", "industries", "malware_families":
 	default:
 		return nil, fmt.Errorf("unsupported filter column %q", column)
 	}
@@ -251,6 +281,71 @@ func (r *PostgresPulseQueryRepository) queryArrayFilterOptions(ctx context.Conte
 	`, column)
 
 	return r.scanFilterOptions(ctx, query, column)
+}
+
+func (r *PostgresPulseQueryRepository) queryAttackIDFilterOptions(ctx context.Context) ([]models.FilterOption, error) {
+	query := `
+		SELECT UPPER(TRIM(val)) AS value, COUNT(DISTINCT p.id) AS pulse_count
+		FROM public.pulses p, unnest(p.attack_ids) AS val
+		WHERE TRIM(val) <> ''
+		GROUP BY UPPER(TRIM(val))
+		ORDER BY pulse_count DESC, value ASC
+		LIMIT 200
+	`
+	return r.scanFilterOptions(ctx, query, "attack_ids")
+}
+
+func (r *PostgresPulseQueryRepository) queryCVEFilterOptions(ctx context.Context) ([]models.FilterOption, error) {
+	query := `
+		SELECT val AS value, COUNT(DISTINCT pulse_id) AS pulse_count
+		FROM (
+			SELECT pulse_id, UPPER(TRIM(indicator)) AS val
+			FROM public.indicators
+			WHERE removed_at IS NULL
+			  AND (LOWER(TRIM(COALESCE(type, ''))) = 'cve' OR indicator ~* '^CVE-[0-9]{4}-[0-9]{4,7}$')
+			UNION
+			SELECT p.id AS pulse_id, UPPER(TRIM(t)) AS val
+			FROM public.pulses p, unnest(p.tags) AS t
+			WHERE t ~* '^CVE-[0-9]{4}-[0-9]{4,7}$'
+		) cve_refs
+		WHERE val <> ''
+		GROUP BY val
+		ORDER BY pulse_count DESC, val ASC
+		LIMIT 200
+	`
+	return r.scanFilterOptions(ctx, query, "cves")
+}
+
+func (r *PostgresPulseQueryRepository) querySeverityOptions(ctx context.Context) ([]models.FilterOption, error) {
+	sevSQL := models.PulseSeverityLabelSQL("p")
+	query := fmt.Sprintf(`
+		SELECT sev AS value, COUNT(*) AS pulse_count
+		FROM (
+			SELECT %s AS sev
+			FROM public.pulses p
+		) s
+		GROUP BY sev
+		ORDER BY CASE sev
+			WHEN 'critical' THEN 1
+			WHEN 'high' THEN 2
+			WHEN 'medium' THEN 3
+			WHEN 'low' THEN 4
+			ELSE 5
+		END ASC
+	`, sevSQL)
+	return r.scanFilterOptions(ctx, query, "severities")
+}
+
+func (r *PostgresPulseQueryRepository) queryAuthorOptions(ctx context.Context) ([]models.FilterOption, error) {
+	query := `
+		SELECT MIN(TRIM(author_name)) AS value, COUNT(*) AS pulse_count
+		FROM public.pulses
+		WHERE TRIM(COALESCE(author_name, '')) <> ''
+		GROUP BY LOWER(TRIM(author_name))
+		ORDER BY pulse_count DESC, value ASC
+		LIMIT 100
+	`
+	return r.scanFilterOptions(ctx, query, "authors")
 }
 
 func (r *PostgresPulseQueryRepository) queryIndicatorTypeOptions(ctx context.Context) ([]models.FilterOption, error) {
@@ -501,11 +596,305 @@ func buildPulseFilterWhere(filters models.PulseFilterParams) (string, []any) {
 		args = append(args, filters.ModifiedTo.UTC())
 		clauses = append(clauses, fmt.Sprintf("p.modified <= $%d", len(args)))
 	}
+	if malware := strings.TrimSpace(filters.Malware); malware != "" {
+		args = append(args, malware)
+		clauses = append(clauses, fmt.Sprintf(
+			"EXISTS (SELECT 1 FROM unnest(p.malware_families) AS mf WHERE LOWER(TRIM(mf)) = LOWER($%d))",
+			len(args),
+		))
+	}
+	if cve := strings.TrimSpace(filters.CVE); cve != "" {
+		args = append(args, cve)
+		clauses = append(clauses, fmt.Sprintf(
+			`(EXISTS (SELECT 1 FROM unnest(p.tags) AS ct WHERE LOWER(TRIM(ct)) = LOWER($%d)) OR EXISTS (SELECT 1 FROM public.indicators ci WHERE ci.pulse_id = p.id AND ci.removed_at IS NULL AND LOWER(TRIM(ci.indicator)) = LOWER($%d)))`,
+			len(args),
+			len(args),
+		))
+	}
+	if atk := strings.TrimSpace(filters.AttackID); atk != "" {
+		args = append(args, atk)
+		clauses = append(clauses, fmt.Sprintf(
+			"EXISTS (SELECT 1 FROM unnest(p.attack_ids) AS ak WHERE LOWER(TRIM(ak)) = LOWER($%d))",
+			len(args),
+		))
+	}
+	if sev := strings.TrimSpace(filters.Severity); sev != "" {
+		args = append(args, sev)
+		clauses = append(clauses, fmt.Sprintf(
+			"%s = LOWER($%d)",
+			models.PulseSeverityLabelSQL("p"),
+			len(args),
+		))
+	}
+	if author := strings.TrimSpace(filters.Author); author != "" {
+		args = append(args, author)
+		clauses = append(clauses, fmt.Sprintf(
+			"LOWER(TRIM(COALESCE(p.author_name, ''))) = LOWER($%d)",
+			len(args),
+		))
+	}
 
 	if len(clauses) == 0 {
 		return "", nil
 	}
 	return " WHERE " + strings.Join(clauses, " AND "), args
+}
+
+// FindRelatedPulses finds related pulses sharing active IOCs, malware families, CVEs, or ATT&CK IDs,
+// strictly excluding pulseID itself and explaining every shared signal cleanly.
+func (r *PostgresPulseQueryRepository) FindRelatedPulses(ctx context.Context, pulseID string, limit int) ([]models.RelatedPulseMatch, error) {
+	if r == nil || r.db == nil {
+		return nil, errors.New("query repository database pool is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var exists bool
+	if err := r.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM public.pulses WHERE id = $1)`, pulseID).Scan(&exists); err != nil {
+		return nil, fmt.Errorf("check pulse %s existence: %w", pulseID, err)
+	}
+	if !exists {
+		return nil, ErrNotFound
+	}
+
+	rows, err := r.db.Query(
+		ctx,
+		`
+		WITH target AS (
+			SELECT id, tags, malware_families, attack_ids
+			FROM public.pulses
+			WHERE id = $1
+		),
+		target_iocs AS (
+			SELECT DISTINCT indicator
+			FROM public.indicators
+			WHERE pulse_id = $1
+			  AND removed_at IS NULL
+			  AND LOWER(TRIM(COALESCE(type, ''))) <> 'cve'
+			  AND indicator !~* '^CVE-[0-9]{4}-[0-9]{4,7}$'
+			  AND TRIM(indicator) <> ''
+		),
+		target_malware AS (
+			SELECT DISTINCT LOWER(TRIM(m)) AS val
+			FROM target, unnest(target.malware_families) AS m
+			WHERE TRIM(m) <> ''
+		),
+		target_attack AS (
+			SELECT DISTINCT UPPER(TRIM(a)) AS val
+			FROM target, unnest(target.attack_ids) AS a
+			WHERE TRIM(a) <> ''
+		),
+		target_cves AS (
+			SELECT DISTINCT UPPER(TRIM(indicator)) AS val
+			FROM public.indicators
+			WHERE pulse_id = $1
+			  AND removed_at IS NULL
+			  AND (LOWER(TRIM(COALESCE(type, ''))) = 'cve' OR indicator ~* '^CVE-[0-9]{4}-[0-9]{4,7}$')
+			UNION
+			SELECT DISTINCT UPPER(TRIM(tg)) AS val
+			FROM target, unnest(target.tags) AS tg
+			WHERE tg ~* '^CVE-[0-9]{4}-[0-9]{4,7}$'
+		),
+		ioc_overlap AS (
+			SELECT
+				i2.pulse_id,
+				COUNT(DISTINCT i2.indicator)::int AS shared_ioc_count,
+				(ARRAY_AGG(DISTINCT i2.indicator ORDER BY i2.indicator))[1:5] AS shared_iocs
+			FROM target_iocs ti
+			JOIN public.indicators i2
+			  ON i2.indicator = ti.indicator
+			 AND i2.removed_at IS NULL
+			 AND i2.pulse_id <> $1
+			GROUP BY i2.pulse_id
+		),
+		candidate_ids AS (
+			SELECT pulse_id FROM ioc_overlap
+			UNION
+			SELECT p.id
+			FROM public.pulses p
+			WHERE p.id <> $1
+			  AND EXISTS (
+				SELECT 1 FROM unnest(p.malware_families) AS pm
+				JOIN target_malware tm ON LOWER(TRIM(pm)) = tm.val
+			  )
+			UNION
+			SELECT p.id
+			FROM public.pulses p
+			WHERE p.id <> $1
+			  AND EXISTS (
+				SELECT 1 FROM unnest(p.attack_ids) AS pa
+				JOIN target_attack ta ON UPPER(TRIM(pa)) = ta.val
+			  )
+			UNION
+			SELECT i.pulse_id
+			FROM public.indicators i
+			JOIN target_cves tc ON UPPER(TRIM(i.indicator)) = tc.val
+			WHERE i.pulse_id <> $1 AND i.removed_at IS NULL
+			UNION
+			SELECT p.id
+			FROM public.pulses p
+			WHERE p.id <> $1
+			  AND EXISTS (
+				SELECT 1 FROM unnest(p.tags) AS pt
+				JOIN target_cves tc ON UPPER(TRIM(pt)) = tc.val
+			  )
+		),
+		scored AS (
+			SELECT
+				p.id,
+				COALESCE(p.name, '') AS name,
+				COALESCE(p.description, '') AS description,
+				COALESCE(p.author_name, '') AS author_name,
+				COALESCE(p.tlp, '') AS tlp,
+				p.created,
+				p.modified,
+				(SELECT COUNT(*)::int FROM public.indicators i WHERE i.pulse_id = p.id AND i.removed_at IS NULL) AS indicator_count,
+				p.tags,
+				p.targeted_countries,
+				p.industries,
+				p.malware_families,
+				p.attack_ids,
+				COALESCE(p.adversary, '') AS adversary,
+				COALESCE(io.shared_ioc_count, 0) AS shared_ioc_count,
+				COALESCE(io.shared_iocs, '{}'::text[]) AS shared_iocs,
+				COALESCE((
+					SELECT ARRAY_AGG(DISTINCT LOWER(TRIM(pm)) ORDER BY LOWER(TRIM(pm)))
+					FROM unnest(p.malware_families) AS pm
+					JOIN target_malware tm ON LOWER(TRIM(pm)) = tm.val
+				), '{}'::text[]) AS shared_malware,
+				COALESCE((
+					SELECT ARRAY_AGG(DISTINCT cve_val ORDER BY cve_val)
+					FROM (
+						SELECT UPPER(TRIM(ci.indicator)) AS cve_val
+						FROM public.indicators ci
+						JOIN target_cves tc ON UPPER(TRIM(ci.indicator)) = tc.val
+						WHERE ci.pulse_id = p.id AND ci.removed_at IS NULL
+						UNION
+						SELECT UPPER(TRIM(ct)) AS cve_val
+						FROM unnest(p.tags) AS ct
+						JOIN target_cves tc ON UPPER(TRIM(ct)) = tc.val
+					) c_all
+				), '{}'::text[]) AS shared_cves,
+				COALESCE((
+					SELECT ARRAY_AGG(DISTINCT UPPER(TRIM(pa)) ORDER BY UPPER(TRIM(pa)))
+					FROM unnest(p.attack_ids) AS pa
+					JOIN target_attack ta ON UPPER(TRIM(pa)) = ta.val
+				), '{}'::text[]) AS shared_attack_ids
+			FROM candidate_ids c
+			JOIN public.pulses p ON p.id = c.pulse_id
+			LEFT JOIN ioc_overlap io ON io.pulse_id = p.id
+			WHERE p.id <> $1
+		)
+		SELECT
+			id, name, description, author_name, tlp, created, modified, indicator_count,
+			tags, targeted_countries, industries, malware_families, attack_ids, adversary,
+			shared_ioc_count, shared_iocs, shared_malware, shared_cves, shared_attack_ids,
+			(
+				shared_ioc_count * 4
+				+ COALESCE(array_length(shared_cves, 1), 0) * 4
+				+ COALESCE(array_length(shared_malware, 1), 0) * 3
+				+ COALESCE(array_length(shared_attack_ids, 1), 0) * 2
+			)::int AS overlap_score
+		FROM scored
+		WHERE shared_ioc_count > 0
+		   OR COALESCE(array_length(shared_malware, 1), 0) > 0
+		   OR COALESCE(array_length(shared_cves, 1), 0) > 0
+		   OR COALESCE(array_length(shared_attack_ids, 1), 0) > 0
+		ORDER BY overlap_score DESC, modified DESC NULLS LAST, id DESC
+		LIMIT $2
+		`,
+		pulseID,
+		limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("find related pulses for %s: %w", pulseID, err)
+	}
+	defer rows.Close()
+
+	matches := make([]models.RelatedPulseMatch, 0)
+	for rows.Next() {
+		var m models.RelatedPulseMatch
+		if err := rows.Scan(
+			&m.Pulse.ID,
+			&m.Pulse.Name,
+			&m.Pulse.Description,
+			&m.Pulse.AuthorName,
+			&m.Pulse.TLP,
+			&m.Pulse.Created,
+			&m.Pulse.Modified,
+			&m.Pulse.IndicatorCount,
+			&m.Pulse.Tags,
+			&m.Pulse.TargetedCountries,
+			&m.Pulse.Industries,
+			&m.Pulse.MalwareFamilies,
+			&m.Pulse.AttackIDs,
+			&m.Pulse.Adversary,
+			&m.SharedIOCCount,
+			&m.SharedIOCs,
+			&m.SharedMalware,
+			&m.SharedCVEs,
+			&m.SharedAttackIDs,
+			&m.Score,
+		); err != nil {
+			return nil, fmt.Errorf("scan related pulse row: %w", err)
+		}
+		ensurePulseRecordSlices(&m.Pulse)
+		ensureRelatedSlices(&m)
+		m.Reasons = buildRelatedReasons(m)
+		matches = append(matches, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate related pulse rows: %w", err)
+	}
+
+	return matches, nil
+}
+
+func ensureRelatedSlices(m *models.RelatedPulseMatch) {
+	if m.SharedIOCs == nil {
+		m.SharedIOCs = []string{}
+	}
+	if m.SharedMalware == nil {
+		m.SharedMalware = []string{}
+	}
+	if m.SharedCVEs == nil {
+		m.SharedCVEs = []string{}
+	}
+	if m.SharedAttackIDs == nil {
+		m.SharedAttackIDs = []string{}
+	}
+}
+
+func buildRelatedReasons(m models.RelatedPulseMatch) []string {
+	reasons := make([]string, 0, 4)
+	if m.SharedIOCCount > 0 {
+		sample := strings.Join(m.SharedIOCs, ", ")
+		if m.SharedIOCCount > len(m.SharedIOCs) && sample != "" {
+			reasons = append(reasons, fmt.Sprintf("%d shared active IOCs (e.g. %s)", m.SharedIOCCount, sample))
+		} else if sample != "" {
+			reasons = append(reasons, fmt.Sprintf("%d shared active IOC(s): %s", m.SharedIOCCount, sample))
+		}
+	}
+	if len(m.SharedMalware) > 0 {
+		reasons = append(reasons, fmt.Sprintf("Shared malware: %s", strings.Join(summarizeSlice(m.SharedMalware, 4), ", ")))
+	}
+	if len(m.SharedCVEs) > 0 {
+		reasons = append(reasons, fmt.Sprintf("Shared CVE(s): %s", strings.Join(summarizeSlice(m.SharedCVEs, 4), ", ")))
+	}
+	if len(m.SharedAttackIDs) > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d shared ATT&CK technique(s): %s", len(m.SharedAttackIDs), strings.Join(summarizeSlice(m.SharedAttackIDs, 4), ", ")))
+	}
+	return reasons
+}
+
+func summarizeSlice(items []string, limit int) []string {
+	if len(items) <= limit {
+		return items
+	}
+	out := append([]string(nil), items[:limit]...)
+	out = append(out, fmt.Sprintf("+%d more", len(items)-limit))
+	return out
 }
 
 func escapeLikePattern(raw string) string {
@@ -533,4 +922,238 @@ func ensurePulseRecordSlices(rec *models.PulseRecord) {
 	if rec.AttackIDs == nil {
 		rec.AttackIDs = []string{}
 	}
+	models.PopulatePulseSeverity(rec)
+}
+
+// GetIndicatorSummary returns aggregate first/last seen timestamps, pulse reach, and observed types
+// across all non-deleted occurrences of value without fabricating unavailable timestamps.
+func (r *PostgresPulseQueryRepository) GetIndicatorSummary(ctx context.Context, value string) (models.IndicatorLookupSummary, error) {
+	summary := models.IndicatorLookupSummary{
+		TimestampSource: "unavailable",
+		ObservedTypes:   []string{},
+	}
+	if r == nil || r.db == nil {
+		return summary, errors.New("query repository database pool is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var (
+		minInd  *time.Time
+		maxInd  *time.Time
+		minAny  *time.Time
+		maxAny  *time.Time
+		pulses  int
+		obsType []string
+	)
+	err := r.db.QueryRow(
+		ctx,
+		`
+		SELECT
+			MIN(i.created),
+			MAX(i.created),
+			MIN(COALESCE(i.created, p.modified, p.created)),
+			MAX(COALESCE(i.created, p.modified, p.created)),
+			COUNT(DISTINCT i.pulse_id)::int,
+			COALESCE(ARRAY_AGG(DISTINCT NULLIF(TRIM(i.type), '')) FILTER (WHERE NULLIF(TRIM(i.type), '') IS NOT NULL), '{}'::text[])
+		FROM public.indicators i
+		JOIN public.pulses p ON p.id = i.pulse_id
+		WHERE i.indicator = $1 AND i.removed_at IS NULL
+		`,
+		value,
+	).Scan(&minInd, &maxInd, &minAny, &maxAny, &pulses, &obsType)
+	if err != nil {
+		return summary, fmt.Errorf("summarize indicator lookup: %w", err)
+	}
+
+	summary.DistinctPulses = pulses
+	if obsType != nil {
+		sort.Strings(obsType)
+		summary.ObservedTypes = obsType
+	}
+	switch {
+	case minInd != nil:
+		summary.FirstSeen = minInd
+		if maxInd != nil {
+			summary.LastSeen = maxInd
+		} else {
+			summary.LastSeen = minInd
+		}
+		summary.TimestampSource = "indicator"
+	case minAny != nil:
+		summary.FirstSeen = minAny
+		if maxAny != nil {
+			summary.LastSeen = maxAny
+		} else {
+			summary.LastSeen = minAny
+		}
+		summary.TimestampSource = "pulse_fallback"
+	default:
+		summary.TimestampSource = "unavailable"
+	}
+	return summary, nil
+}
+
+// GetPulseTimeline builds a chronological timeline from recorded pulse and active indicator timestamps
+// without fabricating events when timestamps are missing.
+func (r *PostgresPulseQueryRepository) GetPulseTimeline(ctx context.Context, pulseID string) (models.PulseTimelineResponse, error) {
+	out := models.PulseTimelineResponse{
+		PulseID:           pulseID,
+		MissingTimestamps: []string{},
+		Events:            []models.PulseTimelineEvent{},
+	}
+	if r == nil || r.db == nil {
+		return out, errors.New("query repository database pool is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var pulseName string
+	err := r.db.QueryRow(
+		ctx,
+		`SELECT COALESCE(name, ''), created, modified FROM public.pulses WHERE id = $1`,
+		pulseID,
+	).Scan(&pulseName, &out.PulseCreated, &out.PulseModified)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return out, ErrNotFound
+		}
+		return out, fmt.Errorf("get pulse timeline header %s: %w", pulseID, err)
+	}
+
+	if err := r.db.QueryRow(
+		ctx,
+		`
+		SELECT
+			COUNT(*)::int,
+			COUNT(created)::int,
+			MIN(created),
+			MAX(created)
+		FROM public.indicators
+		WHERE pulse_id = $1 AND removed_at IS NULL
+		`,
+		pulseID,
+	).Scan(
+		&out.TotalActiveIndicators,
+		&out.IndicatorsWithTimestamp,
+		&out.FirstIndicatorAt,
+		&out.LastIndicatorAt,
+	); err != nil {
+		return out, fmt.Errorf("aggregate indicator timestamps for %s: %w", pulseID, err)
+	}
+	out.IndicatorsMissingTimestamp = out.TotalActiveIndicators - out.IndicatorsWithTimestamp
+
+	if out.PulseCreated == nil {
+		out.MissingTimestamps = append(out.MissingTimestamps, "Pulse created timestamp not recorded")
+	}
+	if out.PulseModified == nil {
+		out.MissingTimestamps = append(out.MissingTimestamps, "Pulse modified timestamp not recorded")
+	}
+	if out.IndicatorsMissingTimestamp > 0 {
+		out.MissingTimestamps = append(out.MissingTimestamps, fmt.Sprintf("%d active indicator(s) missing timestamp", out.IndicatorsMissingTimestamp))
+	}
+
+	events := make([]models.PulseTimelineEvent, 0, 8)
+	if out.PulseCreated != nil {
+		ts := out.PulseCreated.UTC()
+		events = append(events, models.PulseTimelineEvent{
+			Timestamp:      &ts,
+			TimestampLabel: ts.Format(time.RFC3339),
+			Precision:      "exact",
+			Source:         "pulse",
+			Title:          "Pulse created",
+			Detail:         fmt.Sprintf("Initial pulse publication metadata (%s)", fallbackPulseLabel(pulseName, pulseID)),
+		})
+	}
+
+	rows, err := r.db.Query(
+		ctx,
+		`
+		SELECT
+			MIN(created) AS first_in_day,
+			to_char(created AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day_utc,
+			COUNT(*)::int AS cnt
+		FROM public.indicators
+		WHERE pulse_id = $1 AND removed_at IS NULL AND created IS NOT NULL
+		GROUP BY day_utc
+		ORDER BY day_utc ASC
+		`,
+		pulseID,
+	)
+	if err != nil {
+		return out, fmt.Errorf("query indicator timeline buckets for %s: %w", pulseID, err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			firstInDay time.Time
+			dayUTC     string
+			cnt        int
+		)
+		if err := rows.Scan(&firstInDay, &dayUTC, &cnt); err != nil {
+			return out, fmt.Errorf("scan indicator timeline bucket: %w", err)
+		}
+		ts := firstInDay.UTC()
+		noun := "indicators"
+		if cnt == 1 {
+			noun = "indicator"
+		}
+		events = append(events, models.PulseTimelineEvent{
+			Timestamp:      &ts,
+			TimestampLabel: dayUTC,
+			Precision:      "day_bucket",
+			Source:         "indicator",
+			Title:          fmt.Sprintf("%d active %s observed", cnt, noun),
+			Detail:         fmt.Sprintf("Grouped active indicators with creation date on %s (UTC)", dayUTC),
+			Count:          cnt,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return out, fmt.Errorf("iterate indicator timeline buckets: %w", err)
+	}
+
+	if out.PulseModified != nil {
+		ts := out.PulseModified.UTC()
+		events = append(events, models.PulseTimelineEvent{
+			Timestamp:      &ts,
+			TimestampLabel: ts.Format(time.RFC3339),
+			Precision:      "exact",
+			Source:         "pulse",
+			Title:          "Pulse modified",
+			Detail:         "Latest upstream pulse modification timestamp recorded",
+		})
+	}
+
+	sort.SliceStable(events, func(i, j int) bool {
+		if events[i].Timestamp == nil || events[j].Timestamp == nil {
+			return false
+		}
+		if events[i].Timestamp.Equal(*events[j].Timestamp) {
+			// Put pulse.created before indicator buckets and indicator buckets before pulse.modified when timestamps tie.
+			return timelineOrderWeight(events[i]) < timelineOrderWeight(events[j])
+		}
+		return events[i].Timestamp.Before(*events[j].Timestamp)
+	})
+	out.Events = events
+	return out, nil
+}
+
+func timelineOrderWeight(ev models.PulseTimelineEvent) int {
+	if ev.Source == "pulse" && ev.Title == "Pulse created" {
+		return 0
+	}
+	if ev.Source == "indicator" {
+		return 1
+	}
+	return 2
+}
+
+func fallbackPulseLabel(name, id string) string {
+	if strings.TrimSpace(name) != "" {
+		return name
+	}
+	return id
 }

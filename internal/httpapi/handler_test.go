@@ -24,6 +24,8 @@ type fakeQueryService struct {
 	filterOptionsFn     func(ctx context.Context) (models.PulseFilterOptions, error)
 	listIndicatorsFn    func(ctx context.Context, pulseID string, limit, offset int) (models.PaginatedIndicators, error)
 	lookupIndicatorFn   func(ctx context.Context, value string, limit, offset int) (models.IndicatorLookupResponse, error)
+	pulseTimelineFn     func(ctx context.Context, pulseID string) (models.PulseTimelineResponse, error)
+	relatedPulsesFn     func(ctx context.Context, pulseID string, limit int) (models.RelatedPulsesResponse, error)
 	capturedLimitOffset [2]int
 	capturedFilters     models.PulseFilterParams
 	capturedLookupValue string
@@ -76,6 +78,24 @@ func (f *fakeQueryService) LookupIndicator(ctx context.Context, value string, li
 		return f.lookupIndicatorFn(ctx, value, limit, offset)
 	}
 	return models.IndicatorLookupResponse{Value: value, Results: []models.IndicatorPulseMatch{}, Total: 0, Limit: limit, Offset: offset}, nil
+}
+
+func (f *fakeQueryService) GetRelatedPulses(ctx context.Context, pulseID string, limit int) (models.RelatedPulsesResponse, error) {
+	if f.relatedPulsesFn != nil {
+		return f.relatedPulsesFn(ctx, pulseID, limit)
+	}
+	return models.RelatedPulsesResponse{PulseID: pulseID, Results: []models.RelatedPulseMatch{}, Limit: limit}, nil
+}
+
+func (f *fakeQueryService) GetPulseTimeline(ctx context.Context, pulseID string) (models.PulseTimelineResponse, error) {
+	if f.pulseTimelineFn != nil {
+		return f.pulseTimelineFn(ctx, pulseID)
+	}
+	return models.PulseTimelineResponse{
+		PulseID:           pulseID,
+		MissingTimestamps: []string{},
+		Events:            []models.PulseTimelineEvent{},
+	}, nil
 }
 
 func TestHandler_Health(t *testing.T) {
@@ -400,6 +420,10 @@ type fakeAnalyticsService struct {
 	malwareFn   func(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
 	countriesFn func(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
 	industryFn  func(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
+	cveFn       func(ctx context.Context, days, limit int) (models.CVETrendsReport, error)
+	attackFn    func(ctx context.Context, days, limit int) (models.AttackAnalyticsReport, error)
+	iocActFn    func(ctx context.Context, days, limit int) (models.IOCActivityReport, error)
+	corrFn      func(ctx context.Context, days, limit int) (models.ThreatCorrelationReport, error)
 }
 
 func (f *fakeAnalyticsService) PulsesOverTime(ctx context.Context, days int) ([]models.TimelinePoint, error) {
@@ -437,6 +461,41 @@ func (f *fakeAnalyticsService) TopIndustries(ctx context.Context, days, limit in
 	return []models.CategoryCount{}, nil
 }
 
+func (f *fakeAnalyticsService) CVETrends(ctx context.Context, days, limit int) (models.CVETrendsReport, error) {
+	if f.cveFn != nil {
+		return f.cveFn(ctx, days, limit)
+	}
+	return models.CVETrendsReport{
+		TopCVEs:              []models.CategoryCount{},
+		Timeline:             []models.TimelinePoint{},
+		SeverityDistribution: []models.CategoryCount{},
+	}, nil
+}
+
+func (f *fakeAnalyticsService) AttackAnalytics(ctx context.Context, days, limit int) (models.AttackAnalyticsReport, error) {
+	if f.attackFn != nil {
+		return f.attackFn(ctx, days, limit)
+	}
+	return models.AttackAnalyticsReport{
+		Tactics:       []models.AttackTacticGroup{},
+		TopTechniques: []models.AttackTechniqueStat{},
+	}, nil
+}
+
+func (f *fakeAnalyticsService) IOCActivity(ctx context.Context, days, limit int) (models.IOCActivityReport, error) {
+	if f.iocActFn != nil {
+		return f.iocActFn(ctx, days, limit)
+	}
+	return models.IOCActivityReport{TopRecurring: []models.RecurringIndicatorStat{}}, nil
+}
+
+func (f *fakeAnalyticsService) ThreatCorrelation(ctx context.Context, days, limit int) (models.ThreatCorrelationReport, error) {
+	if f.corrFn != nil {
+		return f.corrFn(ctx, days, limit)
+	}
+	return models.ThreatCorrelationReport{TopPairs: []models.CorrelatedPulsePair{}}, nil
+}
+
 func TestHandler_AnalyticsEndpointsAndClickHouseDownResilience(t *testing.T) {
 	pgSvc := &fakeQueryService{}
 	var seenDays []int
@@ -461,6 +520,52 @@ func TestHandler_AnalyticsEndpointsAndClickHouseDownResilience(t *testing.T) {
 			seenDays = append(seenDays, days)
 			return []models.CategoryCount{{Name: "Finance", Count: 5}}, nil
 		},
+		cveFn: func(ctx context.Context, days, limit int) (models.CVETrendsReport, error) {
+			seenDays = append(seenDays, days)
+			return models.CVETrendsReport{
+				TopCVEs:              []models.CategoryCount{{Name: "CVE-2026-142748", Count: 3}},
+				Timeline:             []models.TimelinePoint{{Date: "2026-12-16", Count: 2}},
+				Granularity:          "day",
+				PulsesWithCVEs:       2,
+				DistinctCVECount:     1,
+				TotalCVEObservations: 3,
+				CVSSAvailable:        false,
+				SeverityDistribution: []models.CategoryCount{},
+			}, nil
+		},
+		attackFn: func(ctx context.Context, days, limit int) (models.AttackAnalyticsReport, error) {
+			seenDays = append(seenDays, days)
+			return models.AttackAnalyticsReport{
+				Tactics:           []models.AttackTacticGroup{{Tactic: "Execution", PulseCount: 4, TechniqueCount: 1}},
+				TopTechniques:     []models.AttackTechniqueStat{{AttackID: "T1059", Name: "Command and Scripting Interpreter", Tactic: "Execution", PulseCount: 4}},
+				TotalMappedPulses: 4,
+			}, nil
+		},
+		iocActFn: func(ctx context.Context, days, limit int) (models.IOCActivityReport, error) {
+			seenDays = append(seenDays, days)
+			return models.IOCActivityReport{
+				TotalActiveRecords:  10,
+				DistinctActiveCount: 8,
+				NewlyObservedCount:  5,
+				RecurringCount:      2,
+				InactiveSoftDeleted: 1,
+				TopRecurring:        []models.RecurringIndicatorStat{{Indicator: "192.0.2.99", Type: "IPv4", PulseCount: 2}},
+			}, nil
+		},
+		corrFn: func(ctx context.Context, days, limit int) (models.ThreatCorrelationReport, error) {
+			seenDays = append(seenDays, days)
+			return models.ThreatCorrelationReport{
+				Summary: models.CorrelationSignalSummary{TotalPairs: 1, PulsesLinkedByIOCs: 2},
+				TopPairs: []models.CorrelatedPulsePair{{
+					PulseAID:       "p1",
+					PulseAName:     "Pulse One",
+					PulseBID:       "p2",
+					PulseBName:     "Pulse Two",
+					SharedIOCCount: 2,
+					Score:          10,
+				}},
+			}, nil
+		},
 	}
 
 	router := NewRouterWithAnalytics(pgSvc, analyticsSvc, nil, false)
@@ -474,6 +579,10 @@ func TestHandler_AnalyticsEndpointsAndClickHouseDownResilience(t *testing.T) {
 		{"/api/v1/analytics/malware-families?days=0&limit=5", `"name":"XenoRAT","count":2`},
 		{"/api/v1/analytics/countries?days=30&limit=5", `"name":"Germany","count":3`},
 		{"/api/v1/analytics/industries?days=90&limit=5", `"name":"Finance","count":5`},
+		{"/api/v1/analytics/cve-trends?days=30&limit=5", `"name":"CVE-2026-142748","count":3`},
+		{"/api/v1/analytics/mitre-attack?days=7&limit=5", `"attack_id":"T1059"`},
+		{"/api/v1/analytics/ioc-activity?days=90&limit=5", `"inactive_soft_deleted":1`},
+		{"/api/v1/analytics/correlations?days=0&limit=5", `"total_pairs":1`},
 	} {
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
@@ -482,7 +591,7 @@ func TestHandler_AnalyticsEndpointsAndClickHouseDownResilience(t *testing.T) {
 		}
 	}
 
-	wantDays := []int{7, 0, 7, 0, 30, 90}
+	wantDays := []int{7, 0, 7, 0, 30, 90, 30, 7, 90, 0}
 	if len(seenDays) != len(wantDays) {
 		t.Fatalf("expected %d calls, got %v", len(wantDays), seenDays)
 	}
@@ -784,5 +893,120 @@ func TestHandler_AIAskEndpointGuardsAndRetrievalDegradation(t *testing.T) {
 	router.ServeHTTP(wHealth, httptest.NewRequest(http.MethodGet, "/health", nil))
 	if wHealth.Code != http.StatusOK {
 		t.Fatalf("expected /health 200 when Rust retrieval is down, got %d", wHealth.Code)
+	}
+}
+
+func TestHandler_EnhancedSubscribedPulsesFiltersAndRelatedEndpoint(t *testing.T) {
+	svc := &fakeQueryService{
+		relatedPulsesFn: func(_ context.Context, id string, limit int) (models.RelatedPulsesResponse, error) {
+			if id == "missing" {
+				return models.RelatedPulsesResponse{}, repository.ErrNotFound
+			}
+			return models.RelatedPulsesResponse{
+				PulseID: id,
+				Limit:   limit,
+				Results: []models.RelatedPulseMatch{
+					{
+						Pulse:           models.PulseRecord{ID: "p-related-1", Name: "Sibling Threat", Severity: "high"},
+						Score:           7,
+						SharedIOCCount:  1,
+						SharedIOCs:      []string{"198.51.100.7"},
+						SharedMalware:   []string{"cobalt strike"},
+						SharedCVEs:      []string{},
+						SharedAttackIDs: []string{"T1059.001"},
+						Reasons:         []string{"1 shared active IOC(s): 198.51.100.7"},
+					},
+				},
+			}, nil
+		},
+	}
+	router := NewRouter(svc)
+
+	// New filter query parameters forwarded cleanly.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/pulses?malware=Cobalt+Strike&cve=CVE-2026-142748&attack_id=T1059.001&severity=critical&author=AlienVault", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for enhanced pulse filters, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if svc.capturedFilters.Malware != "Cobalt Strike" ||
+		svc.capturedFilters.CVE != "CVE-2026-142748" ||
+		svc.capturedFilters.AttackID != "T1059.001" ||
+		svc.capturedFilters.Severity != "critical" ||
+		svc.capturedFilters.Author != "AlienVault" {
+		t.Fatalf("unexpected captured filters: %+v", svc.capturedFilters)
+	}
+
+	// Invalid severity -> 400.
+	recBadSev := httptest.NewRecorder()
+	router.ServeHTTP(recBadSev, httptest.NewRequest(http.MethodGet, "/api/v1/pulses?severity=catastrophic", nil))
+	if recBadSev.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid severity, got %d", recBadSev.Code)
+	}
+
+	// Related pulses endpoint -> 200, 404, 400.
+	recRel := httptest.NewRecorder()
+	router.ServeHTTP(recRel, httptest.NewRequest(http.MethodGet, "/api/v1/pulses/p-main/related?limit=3", nil))
+	if recRel.Code != http.StatusOK || !strings.Contains(recRel.Body.String(), `"p-related-1"`) || !strings.Contains(recRel.Body.String(), `"1 shared active IOC(s): 198.51.100.7"`) {
+		t.Fatalf("unexpected /related response: %d %s", recRel.Code, recRel.Body.String())
+	}
+
+	recMissing := httptest.NewRecorder()
+	router.ServeHTTP(recMissing, httptest.NewRequest(http.MethodGet, "/api/v1/pulses/missing/related", nil))
+	if recMissing.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown pulse /related, got %d", recMissing.Code)
+	}
+
+	recBadLim := httptest.NewRecorder()
+	router.ServeHTTP(recBadLim, httptest.NewRequest(http.MethodGet, "/api/v1/pulses/p-main/related?limit=99", nil))
+	if recBadLim.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for oversized /related limit, got %d", recBadLim.Code)
+	}
+}
+
+func TestHandler_PulseTimelineEndpoint(t *testing.T) {
+	created := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	svc := &fakeQueryService{
+		pulseTimelineFn: func(ctx context.Context, pulseID string) (models.PulseTimelineResponse, error) {
+			if pulseID == "missing" {
+				return models.PulseTimelineResponse{}, repository.ErrNotFound
+			}
+			return models.PulseTimelineResponse{
+				PulseID:                    pulseID,
+				PulseCreated:               &created,
+				TotalActiveIndicators:      3,
+				IndicatorsWithTimestamp:    2,
+				IndicatorsMissingTimestamp: 1,
+				MissingTimestamps:          []string{"Pulse modified timestamp not recorded", "1 active indicator(s) missing timestamp"},
+				Events: []models.PulseTimelineEvent{
+					{
+						Timestamp:      &created,
+						TimestampLabel: created.Format(time.RFC3339),
+						Precision:      "exact",
+						Source:         "pulse",
+						Title:          "Pulse created",
+					},
+				},
+			}, nil
+		},
+	}
+	router := NewRouter(svc)
+
+	recOK := httptest.NewRecorder()
+	router.ServeHTTP(recOK, httptest.NewRequest(http.MethodGet, "/api/v1/pulses/p1/timeline", nil))
+	if recOK.Code != http.StatusOK || !strings.Contains(recOK.Body.String(), `"indicators_missing_timestamp":1`) {
+		t.Fatalf("unexpected /timeline response: %d %s", recOK.Code, recOK.Body.String())
+	}
+
+	recNotFound := httptest.NewRecorder()
+	router.ServeHTTP(recNotFound, httptest.NewRequest(http.MethodGet, "/api/v1/pulses/missing/timeline", nil))
+	if recNotFound.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown pulse timeline, got %d", recNotFound.Code)
+	}
+
+	recBadQuery := httptest.NewRecorder()
+	router.ServeHTTP(recBadQuery, httptest.NewRequest(http.MethodGet, "/api/v1/pulses/p1/timeline?foo=bar", nil))
+	if recBadQuery.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for extra query param on timeline, got %d", recBadQuery.Code)
 	}
 }

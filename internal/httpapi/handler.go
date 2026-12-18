@@ -118,6 +118,8 @@ func newRouter(
 	mux.HandleFunc("GET /api/v1/pulses", h.handleListPulses)
 	mux.HandleFunc("GET /api/v1/pulses/filters", h.handleGetPulseFilters)
 	mux.HandleFunc("GET /api/v1/pulses/{id}", h.handleGetPulse)
+	mux.HandleFunc("GET /api/v1/pulses/{id}/related", h.handleGetRelatedPulses)
+	mux.HandleFunc("GET /api/v1/pulses/{id}/timeline", h.handleGetPulseTimeline)
 	mux.HandleFunc("GET /api/v1/pulses/{id}/indicators", h.handleListPulseIndicators)
 	mux.HandleFunc("GET /api/v1/indicators", h.handleLookupIndicator)
 	mux.HandleFunc("GET /api/v1/analytics/pulses-over-time", h.handleAnalyticsPulsesOverTime)
@@ -132,6 +134,18 @@ func newRouter(
 	}))
 	mux.HandleFunc("GET /api/v1/analytics/industries", h.handleAnalyticsBreakdown(services.DefaultAnalyticsTopLimit, services.MaxAnalyticsTopLimit, func(a services.AnalyticsQueryService, r *http.Request, days, limit int) ([]models.CategoryCount, error) {
 		return a.TopIndustries(r.Context(), days, limit)
+	}))
+	mux.HandleFunc("GET /api/v1/analytics/cve-trends", h.handleAnalyticsPayload(services.DefaultAnalyticsTopLimit, services.MaxAnalyticsTopLimit, func(a services.AnalyticsQueryService, r *http.Request, days, limit int) (any, error) {
+		return a.CVETrends(r.Context(), days, limit)
+	}))
+	mux.HandleFunc("GET /api/v1/analytics/mitre-attack", h.handleAnalyticsPayload(services.DefaultAnalyticsTopLimit, services.MaxAnalyticsTopLimit, func(a services.AnalyticsQueryService, r *http.Request, days, limit int) (any, error) {
+		return a.AttackAnalytics(r.Context(), days, limit)
+	}))
+	mux.HandleFunc("GET /api/v1/analytics/ioc-activity", h.handleAnalyticsPayload(services.DefaultAnalyticsTopLimit, services.MaxAnalyticsTopLimit, func(a services.AnalyticsQueryService, r *http.Request, days, limit int) (any, error) {
+		return a.IOCActivity(r.Context(), days, limit)
+	}))
+	mux.HandleFunc("GET /api/v1/analytics/correlations", h.handleAnalyticsPayload(services.DefaultAnalyticsTopLimit, services.MaxAnalyticsTopLimit, func(a services.AnalyticsQueryService, r *http.Request, days, limit int) (any, error) {
+		return a.ThreatCorrelation(r.Context(), days, limit)
 	}))
 	mux.HandleFunc("GET /api/v1/ai/status", h.handleAIStatus)
 	mux.HandleFunc("POST /api/v1/ai/search-filters", h.handleAISearchFilters)
@@ -208,6 +222,11 @@ func (h *Handler) handleListPulses(w http.ResponseWriter, r *http.Request) {
 		"country",
 		"industry",
 		"indicator_type",
+		"malware",
+		"cve",
+		"attack_id",
+		"severity",
+		"author",
 		"modified_from",
 		"modified_to",
 	)
@@ -265,6 +284,53 @@ func (h *Handler) handleGetPulse(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, pulse)
+}
+
+func (h *Handler) handleGetRelatedPulses(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "pulse id is required")
+		return
+	}
+
+	q := r.URL.Query()
+	if err := rejectUnknownQueryParams(q, "limit"); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	limit, err := parseIntQueryParam(q, "limit", services.DefaultRelatedPulsesLimit, 1, services.MaxRelatedPulsesLimit)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+
+	resp, err := h.svc.GetRelatedPulses(r.Context(), id, limit)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleGetPulseTimeline(w http.ResponseWriter, r *http.Request) {
+	if err := rejectAllQueryParams(r.URL.Query()); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "pulse id is required")
+		return
+	}
+
+	resp, err := h.svc.GetPulseTimeline(r.Context(), id)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) handleListPulseIndicators(w http.ResponseWriter, r *http.Request) {
@@ -542,29 +608,69 @@ func (h *Handler) handleAnalyticsPulsesOverTime(w http.ResponseWriter, r *http.R
 	})
 }
 
+func (h *Handler) parseAnalyticsWindowParams(
+	w http.ResponseWriter,
+	r *http.Request,
+	defaultLimit int,
+	maxLimit int,
+) (int, int, bool) {
+	q := r.URL.Query()
+	if err := rejectUnknownQueryParams(q, "limit", "days"); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return 0, 0, false
+	}
+	limit, err := parseIntQueryParam(q, "limit", defaultLimit, 1, maxLimit)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return 0, 0, false
+	}
+	days, err := parseIntQueryParam(q, "days", 0, 0, services.MaxAnalyticsDays)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return 0, 0, false
+	}
+	if h.analytics == nil {
+		writeError(w, http.StatusServiceUnavailable, "analytics_unavailable", "analytics service unavailable")
+		return 0, 0, false
+	}
+	return days, limit, true
+}
+
+func (h *Handler) handleAnalyticsPayload(
+	defaultLimit int,
+	maxLimit int,
+	queryFn func(services.AnalyticsQueryService, *http.Request, int, int) (any, error),
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		days, limit, ok := h.parseAnalyticsWindowParams(w, r, defaultLimit, maxLimit)
+		if !ok {
+			return
+		}
+		payload, err := queryFn(h.analytics, r, days, limit)
+		if err != nil {
+			h.writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Days  int `json:"days"`
+			Limit int `json:"limit"`
+			Data  any `json:"data"`
+		}{
+			Days:  days,
+			Limit: limit,
+			Data:  payload,
+		})
+	}
+}
+
 func (h *Handler) handleAnalyticsBreakdown(
 	defaultLimit int,
 	maxLimit int,
 	queryFn func(services.AnalyticsQueryService, *http.Request, int, int) ([]models.CategoryCount, error),
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		if err := rejectUnknownQueryParams(q, "limit", "days"); err != nil {
-			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
-			return
-		}
-		limit, err := parseIntQueryParam(q, "limit", defaultLimit, 1, maxLimit)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
-			return
-		}
-		days, err := parseIntQueryParam(q, "days", 0, 0, services.MaxAnalyticsDays)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
-			return
-		}
-		if h.analytics == nil {
-			writeError(w, http.StatusServiceUnavailable, "analytics_unavailable", "analytics service unavailable")
+		days, limit, ok := h.parseAnalyticsWindowParams(w, r, defaultLimit, maxLimit)
+		if !ok {
 			return
 		}
 
@@ -640,6 +746,24 @@ func parsePulseFilterParams(q url.Values) (models.PulseFilterParams, error) {
 		return params, err
 	}
 	if params.IndicatorType, err = singleQueryValue(q, "indicator_type"); err != nil {
+		return params, err
+	}
+	if params.Malware, err = singleQueryValue(q, "malware"); err != nil {
+		return params, err
+	}
+	if params.CVE, err = singleQueryValue(q, "cve"); err != nil {
+		return params, err
+	}
+	if params.AttackID, err = singleQueryValue(q, "attack_id"); err != nil {
+		return params, err
+	}
+	if params.Severity, err = singleQueryValue(q, "severity"); err != nil {
+		return params, err
+	}
+	if params.Severity != "" && !models.IsValidSeverity(params.Severity) {
+		return params, errors.New("'severity' must be one of critical, high, medium, low, unknown")
+	}
+	if params.Author, err = singleQueryValue(q, "author"); err != nil {
 		return params, err
 	}
 

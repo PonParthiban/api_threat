@@ -12,8 +12,10 @@ import (
 )
 
 const (
-	DefaultQueryLimit = 20
-	MaxQueryLimit     = 100
+	DefaultQueryLimit         = 20
+	MaxQueryLimit             = 100
+	DefaultRelatedPulsesLimit = 5
+	MaxRelatedPulsesLimit     = 20
 
 	defaultAPIQueryTimeout  = 5 * time.Second
 	defaultHealthPingBudget = 2 * time.Second
@@ -30,6 +32,8 @@ type QueryService interface {
 	GetPulseFilterOptions(ctx context.Context) (models.PulseFilterOptions, error)
 	ListPulseIndicators(ctx context.Context, pulseID string, limit, offset int) (models.PaginatedIndicators, error)
 	LookupIndicator(ctx context.Context, value string, limit, offset int) (models.IndicatorLookupResponse, error)
+	GetPulseTimeline(ctx context.Context, pulseID string) (models.PulseTimelineResponse, error)
+	GetRelatedPulses(ctx context.Context, pulseID string, limit int) (models.RelatedPulsesResponse, error)
 }
 
 // PulseQueryService validates inputs, enforces query timeouts, and delegates to PulseQueryRepository.
@@ -81,6 +85,9 @@ func (s *PulseQueryService) ListPulses(ctx context.Context, filters models.Pulse
 	if filters.ModifiedFrom != nil && filters.ModifiedTo != nil && filters.ModifiedFrom.After(*filters.ModifiedTo) {
 		return models.PaginatedPulses{}, fmt.Errorf("%w: modified_from must be <= modified_to", ErrInvalidInput)
 	}
+	if strings.TrimSpace(filters.Severity) != "" && !models.IsValidSeverity(filters.Severity) {
+		return models.PaginatedPulses{}, fmt.Errorf("%w: severity must be one of critical, high, medium, low, unknown", ErrInvalidInput)
+	}
 
 	qCtx, cancel := s.withQueryTimeout(ctx)
 	defer cancel()
@@ -126,10 +133,55 @@ func (s *PulseQueryService) GetPulseFilterOptions(ctx context.Context) (models.P
 	if opts.IndicatorTypes == nil {
 		opts.IndicatorTypes = make([]models.FilterOption, 0)
 	}
+	if opts.MalwareFamilies == nil {
+		opts.MalwareFamilies = make([]models.FilterOption, 0)
+	}
+	if opts.CVEs == nil {
+		opts.CVEs = make([]models.FilterOption, 0)
+	}
+	if opts.AttackIDs == nil {
+		opts.AttackIDs = make([]models.FilterOption, 0)
+	}
+	if opts.Severities == nil {
+		opts.Severities = make([]models.FilterOption, 0)
+	}
+	if opts.Authors == nil {
+		opts.Authors = make([]models.FilterOption, 0)
+	}
 	return opts, nil
 }
 
-// GetPulse returns a single pulse by ID or repository.ErrNotFound.
+// GetRelatedPulses returns pulses overlapping on active IOCs, malware families, CVEs, or MITRE ATT&CK IDs.
+func (s *PulseQueryService) GetRelatedPulses(ctx context.Context, pulseID string, limit int) (models.RelatedPulsesResponse, error) {
+	if s == nil || s.repo == nil {
+		return models.RelatedPulsesResponse{}, errors.New("query service repository is nil")
+	}
+	trimmedID := strings.TrimSpace(pulseID)
+	if trimmedID == "" {
+		return models.RelatedPulsesResponse{}, fmt.Errorf("%w: pulse id must not be empty", ErrInvalidInput)
+	}
+	if limit < 1 || limit > MaxRelatedPulsesLimit {
+		return models.RelatedPulsesResponse{}, fmt.Errorf("%w: limit must be between 1 and %d", ErrInvalidInput, MaxRelatedPulsesLimit)
+	}
+
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+
+	results, err := s.repo.FindRelatedPulses(qCtx, trimmedID, limit)
+	if err != nil {
+		return models.RelatedPulsesResponse{}, err
+	}
+	if results == nil {
+		results = make([]models.RelatedPulseMatch, 0)
+	}
+	return models.RelatedPulsesResponse{
+		PulseID: trimmedID,
+		Results: results,
+		Limit:   limit,
+	}, nil
+}
+
+// GetPulse returns a single pulse by ID (with canonical ATT&CK metadata) or repository.ErrNotFound.
 func (s *PulseQueryService) GetPulse(ctx context.Context, id string) (models.PulseRecord, error) {
 	if s == nil || s.repo == nil {
 		return models.PulseRecord{}, errors.New("query service repository is nil")
@@ -142,7 +194,38 @@ func (s *PulseQueryService) GetPulse(ctx context.Context, id string) (models.Pul
 	qCtx, cancel := s.withQueryTimeout(ctx)
 	defer cancel()
 
-	return s.repo.GetPulseByID(qCtx, trimmedID)
+	rec, err := s.repo.GetPulseByID(qCtx, trimmedID)
+	if err != nil {
+		return models.PulseRecord{}, err
+	}
+	rec.AttackDetails = models.BuildPulseAttackDetails(rec.AttackIDs)
+	return rec, nil
+}
+
+// GetPulseTimeline returns chronological pulse and active indicator timestamps without inventing missing dates.
+func (s *PulseQueryService) GetPulseTimeline(ctx context.Context, pulseID string) (models.PulseTimelineResponse, error) {
+	if s == nil || s.repo == nil {
+		return models.PulseTimelineResponse{}, errors.New("query service repository is nil")
+	}
+	trimmedID := strings.TrimSpace(pulseID)
+	if trimmedID == "" {
+		return models.PulseTimelineResponse{}, fmt.Errorf("%w: pulse id must not be empty", ErrInvalidInput)
+	}
+
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+
+	resp, err := s.repo.GetPulseTimeline(qCtx, trimmedID)
+	if err != nil {
+		return models.PulseTimelineResponse{}, err
+	}
+	if resp.MissingTimestamps == nil {
+		resp.MissingTimestamps = []string{}
+	}
+	if resp.Events == nil {
+		resp.Events = []models.PulseTimelineEvent{}
+	}
+	return resp, nil
 }
 
 // ListPulseIndicators returns paginated active indicators for pulseID.
@@ -200,13 +283,28 @@ func (s *PulseQueryService) LookupIndicator(ctx context.Context, value string, l
 	if results == nil {
 		results = make([]models.IndicatorPulseMatch, 0)
 	}
+	summary, err := s.repo.GetIndicatorSummary(qCtx, value)
+	if err != nil {
+		return models.IndicatorLookupResponse{}, err
+	}
+	if summary.ObservedTypes == nil {
+		summary.ObservedTypes = make([]string, 0)
+	}
+	if summary.TimestampSource == "" {
+		summary.TimestampSource = "unavailable"
+	}
 
 	return models.IndicatorLookupResponse{
-		Value:   value,
-		Results: results,
-		Total:   total,
-		Limit:   limit,
-		Offset:  offset,
+		Value:           value,
+		Results:         results,
+		Total:           total,
+		Limit:           limit,
+		Offset:          offset,
+		FirstSeen:       summary.FirstSeen,
+		LastSeen:        summary.LastSeen,
+		TimestampSource: summary.TimestampSource,
+		DistinctPulses:  summary.DistinctPulses,
+		ObservedTypes:   summary.ObservedTypes,
 	}, nil
 }
 

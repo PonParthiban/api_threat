@@ -29,6 +29,10 @@ type AnalyticsQueryService interface {
 	TopMalwareFamilies(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
 	TopCountries(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
 	TopIndustries(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
+	CVETrends(ctx context.Context, days, limit int) (models.CVETrendsReport, error)
+	AttackAnalytics(ctx context.Context, days, limit int) (models.AttackAnalyticsReport, error)
+	IOCActivity(ctx context.Context, days, limit int) (models.IOCActivityReport, error)
+	ThreatCorrelation(ctx context.Context, days, limit int) (models.ThreatCorrelationReport, error)
 }
 
 // ClickHouseQueryService validates query parameters, enforces timeouts, and queries ClickHouse.
@@ -100,6 +104,100 @@ func (s *ClickHouseQueryService) TopIndustries(ctx context.Context, days, limit 
 	})
 }
 
+// CVETrends returns observed CVE counts, timeline buckets, and honest CVSS availability.
+func (s *ClickHouseQueryService) CVETrends(ctx context.Context, days, limit int) (models.CVETrendsReport, error) {
+	if err := s.validateQuery(days, limit, MaxAnalyticsTopLimit); err != nil {
+		return models.CVETrendsReport{}, err
+	}
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+
+	report, err := s.reader.CVETrends(qCtx, days, limit)
+	if err != nil {
+		return models.CVETrendsReport{}, fmt.Errorf("%w: %v", ErrAnalyticsUnavailable, err)
+	}
+	if report.TopCVEs == nil {
+		report.TopCVEs = make([]models.CategoryCount, 0)
+	}
+	if report.Timeline == nil {
+		report.Timeline = make([]models.TimelinePoint, 0)
+	}
+	if report.SeverityDistribution == nil {
+		report.SeverityDistribution = make([]models.CategoryCount, 0)
+	}
+	return report, nil
+}
+
+// AttackAnalytics returns MITRE ATT&CK tactic groups and top technique pulse counts.
+func (s *ClickHouseQueryService) AttackAnalytics(ctx context.Context, days, limit int) (models.AttackAnalyticsReport, error) {
+	if err := s.validateQuery(days, limit, MaxAnalyticsTopLimit); err != nil {
+		return models.AttackAnalyticsReport{}, err
+	}
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+
+	report, err := s.reader.AttackAnalytics(qCtx, days, limit)
+	if err != nil {
+		return models.AttackAnalyticsReport{}, fmt.Errorf("%w: %v", ErrAnalyticsUnavailable, err)
+	}
+	if report.Tactics == nil {
+		report.Tactics = make([]models.AttackTacticGroup, 0)
+	}
+	if report.TopTechniques == nil {
+		report.TopTechniques = make([]models.AttackTechniqueStat, 0)
+	}
+	return report, nil
+}
+
+// IOCActivity returns newly observed, recurring, and inactive (soft-deleted) IOC counts.
+func (s *ClickHouseQueryService) IOCActivity(ctx context.Context, days, limit int) (models.IOCActivityReport, error) {
+	if err := s.validateQuery(days, limit, MaxAnalyticsTopLimit); err != nil {
+		return models.IOCActivityReport{}, err
+	}
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+
+	report, err := s.reader.IOCActivity(qCtx, days, limit)
+	if err != nil {
+		return models.IOCActivityReport{}, fmt.Errorf("%w: %v", ErrAnalyticsUnavailable, err)
+	}
+	if report.TopRecurring == nil {
+		report.TopRecurring = make([]models.RecurringIndicatorStat, 0)
+	}
+	return report, nil
+}
+
+// ThreatCorrelation returns cross-pulse correlation summary and top related pulse pairs.
+func (s *ClickHouseQueryService) ThreatCorrelation(ctx context.Context, days, limit int) (models.ThreatCorrelationReport, error) {
+	if err := s.validateQuery(days, limit, MaxAnalyticsTopLimit); err != nil {
+		return models.ThreatCorrelationReport{}, err
+	}
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+
+	report, err := s.reader.ThreatCorrelation(qCtx, days, limit)
+	if err != nil {
+		return models.ThreatCorrelationReport{}, fmt.Errorf("%w: %v", ErrAnalyticsUnavailable, err)
+	}
+	if report.TopPairs == nil {
+		report.TopPairs = make([]models.CorrelatedPulsePair, 0)
+	}
+	return report, nil
+}
+
+func (s *ClickHouseQueryService) validateQuery(days, limit, maxLimit int) error {
+	if days < 0 || days > MaxAnalyticsDays {
+		return fmt.Errorf("%w: days must be 0 (all time) or between 1 and %d", ErrInvalidInput, MaxAnalyticsDays)
+	}
+	if limit < 1 || limit > maxLimit {
+		return fmt.Errorf("%w: limit must be between 1 and %d", ErrInvalidInput, maxLimit)
+	}
+	if s == nil || s.reader == nil {
+		return ErrAnalyticsUnavailable
+	}
+	return nil
+}
+
 func (s *ClickHouseQueryService) queryBreakdown(
 	ctx context.Context,
 	days int,
@@ -107,14 +205,8 @@ func (s *ClickHouseQueryService) queryBreakdown(
 	maxLimit int,
 	fn func(context.Context, int, int) ([]models.CategoryCount, error),
 ) ([]models.CategoryCount, error) {
-	if days < 0 || days > MaxAnalyticsDays {
-		return nil, fmt.Errorf("%w: days must be 0 (all time) or between 1 and %d", ErrInvalidInput, MaxAnalyticsDays)
-	}
-	if limit < 1 || limit > maxLimit {
-		return nil, fmt.Errorf("%w: limit must be between 1 and %d", ErrInvalidInput, maxLimit)
-	}
-	if s == nil || s.reader == nil {
-		return nil, ErrAnalyticsUnavailable
+	if err := s.validateQuery(days, limit, maxLimit); err != nil {
+		return nil, err
 	}
 
 	qCtx, cancel := s.withQueryTimeout(ctx)

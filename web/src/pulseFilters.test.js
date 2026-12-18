@@ -50,12 +50,22 @@ test("buildActiveFilterChips and hasActivePulseFilters track all active filters"
   const filters = {
     ...EMPTY_PULSE_FILTERS,
     q: " cobalt ",
+    severity: "critical",
+    malware: "cobalt strike",
+    cve: "CVE-2026-142748",
+    attackId: "T1059",
+    author: "AlienVault",
     country: "germany",
     industry: "finance",
   };
   assert.equal(hasActivePulseFilters(filters), true);
   assert.deepEqual(buildActiveFilterChips(filters), [
     { key: "q", label: "Search", value: "cobalt" },
+    { key: "severity", label: "Severity", value: "critical" },
+    { key: "malware", label: "Malware", value: "cobalt strike" },
+    { key: "cve", label: "CVE", value: "CVE-2026-142748" },
+    { key: "attackId", label: "ATT&CK", value: "T1059" },
+    { key: "author", label: "Author", value: "AlienVault" },
     { key: "country", label: "Country", value: "germany" },
     { key: "industry", label: "Industry", value: "finance" },
   ]);

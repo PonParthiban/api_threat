@@ -542,3 +542,164 @@ func TestIntegration_ClickHouseWindowFilteringAllTimeAndMalwareSuffixMerge(t *te
 		t.Fatalf("expected 3 indicator types in All time, got %+v (err=%v)", indAll, err)
 	}
 }
+
+func TestIntegration_ClickHouseThreatAnalyticsEnhancements(t *testing.T) {
+	pgPool, chStore, pulseRepo, pgSource := openTestAnalyticsEnv(t)
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	p1 := "ch-enh-1-" + suffix
+	p2 := "ch-enh-2-" + suffix
+	p3Old := "ch-enh-old-" + suffix
+	registerPGPulseCleanup(t, pgPool, p1, p2, p3Old)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	now := time.Now().UTC()
+	recentTS1 := now.Add(-48 * time.Hour).Format(time.RFC3339)
+	recentTS2 := now.Add(-24 * time.Hour).Format(time.RFC3339)
+	oldTS := now.Add(-120 * 24 * time.Hour).Format(time.RFC3339)
+
+	// p1 and p2 share active IOC (203.0.113.77), Cobalt Strike, CVE-2026-142748, and T1059.001,
+	// while p1 also has a deleted IOC (removed.enh.invalid) that must NOT trigger correlations or active counts.
+	if _, err := pulseRepo.SavePulseWithResult(ctx, models.Pulse{
+		ID:              p1,
+		Name:            "Campaign Alpha exploiting CVE-2026-142748",
+		TLP:             "white",
+		Created:         recentTS1,
+		Modified:        recentTS1,
+		Tags:            []string{"cve-2026-142748"},
+		MalwareFamilies: []string{"Cobalt Strike - S0154"},
+		AttackIDs:       []string{"T1059.001", "T1204", "T9999"},
+		Indicators: []models.Indicator{
+			{ID: 1, Indicator: "203.0.113.77", Type: "IPv4", IsActive: 1, Created: recentTS1},
+			{ID: 2, Indicator: "CVE-2026-142748", Type: "CVE", IsActive: 1, Created: recentTS1},
+			{ID: 3, Indicator: "removed.enh.invalid", Type: "domain", IsActive: 1, Created: recentTS1},
+			{ID: 4, Indicator: "solo-new.invalid", Type: "domain", IsActive: 1, Created: recentTS1},
+		},
+	}); err != nil {
+		t.Fatalf("save p1: %v", err)
+	}
+
+	if _, err := pulseRepo.SavePulseWithResult(ctx, models.Pulse{
+		ID:              p2,
+		Name:            "Campaign Beta follow-up",
+		TLP:             "green",
+		Created:         recentTS2,
+		Modified:        recentTS2,
+		Tags:            []string{"CVE-2026-142748"},
+		MalwareFamilies: []string{"cobalt strike"},
+		AttackIDs:       []string{"T1059.001", "T1486"},
+		Indicators: []models.Indicator{
+			{ID: 11, Indicator: "203.0.113.77", Type: "IPv4", IsActive: 1, Created: recentTS2},
+			{ID: 12, Indicator: "removed.enh.invalid", Type: "domain", IsActive: 1, Created: recentTS2},
+			{ID: 13, Indicator: "recurring-hist.invalid", Type: "domain", IsActive: 1, Created: recentTS2},
+		},
+	}); err != nil {
+		t.Fatalf("save p2: %v", err)
+	}
+
+	// p3Old is outside 30d window and shares recurring-hist.invalid with p2, plus CVE-2021-44228.
+	if _, err := pulseRepo.SavePulseWithResult(ctx, models.Pulse{
+		ID:              p3Old,
+		Name:            "Historical Log4j bulletin CVE-2021-44228",
+		TLP:             "white",
+		Created:         oldTS,
+		Modified:        oldTS,
+		MalwareFamilies: []string{"AsyncRAT"},
+		AttackIDs:       []string{"T1027"},
+		Indicators: []models.Indicator{
+			{ID: 21, Indicator: "recurring-hist.invalid", Type: "domain", IsActive: 1, Created: oldTS},
+		},
+	}); err != nil {
+		t.Fatalf("save p3Old: %v", err)
+	}
+
+	// Soft-delete indicator 3 on p1 AND indicator 12 on p2 in PostgreSQL before syncing,
+	// so removed.enh.invalid must count under inactive_soft_deleted and NOT as a shared active IOC!
+	if _, err := pgPool.Exec(ctx, `UPDATE public.indicators SET removed_at = NOW() WHERE (pulse_id = $1 AND id = 3) OR (pulse_id = $2 AND id = 12)`, p1, p2); err != nil {
+		t.Fatalf("soft-delete indicators failed: %v", err)
+	}
+
+	ingestSvc := services.NewAnalyticsIngestService(pgSource, chStore, services.AnalyticsIngestOptions{
+		BatchSize:    10,
+		WriteTimeout: 10 * time.Second,
+	})
+	if _, _, err := ingestSvc.IngestPulseIDs(ctx, []string{p1, p2, p3Old}); err != nil {
+		t.Fatalf("initial ingest failed: %v", err)
+	}
+	// Duplicate re-ingestion to exercise argMax(..., version) deduplication.
+	if _, _, err := ingestSvc.IngestPulseIDs(ctx, []string{p1, p2}); err != nil {
+		t.Fatalf("duplicate ingest failed: %v", err)
+	}
+
+	querySvc := services.NewClickHouseQueryService(chStore, 5*time.Second)
+
+	// 1. CVE Trends (30d excludes p3Old/CVE-2021-44228; All time includes both).
+	cve30, err := querySvc.CVETrends(ctx, 30, 10)
+	if err != nil {
+		t.Fatalf("CVETrends(30) failed: %v", err)
+	}
+	if cve30.CVSSAvailable || len(cve30.SeverityDistribution) != 0 {
+		t.Fatalf("expected honest non-fabricated CVSS state, got %+v", cve30)
+	}
+	if cve30.PulsesWithCVEs != 2 || len(cve30.TopCVEs) != 1 || cve30.TopCVEs[0].Name != "CVE-2026-142748" || cve30.TopCVEs[0].Count != 2 {
+		t.Fatalf("unexpected CVETrends(30) result: %+v", cve30)
+	}
+	cveAll, err := querySvc.CVETrends(ctx, 0, 10)
+	if err != nil || cveAll.PulsesWithCVEs != 3 || cveAll.DistinctCVECount != 2 {
+		t.Fatalf("unexpected CVETrends(0) result: %+v (err=%v)", cveAll, err)
+	}
+
+	// 2. MITRE ATT&CK Analytics (Execution tactic has p1 & p2, never double-counting T1059.001 + T1204 on p1!).
+	att30, err := querySvc.AttackAnalytics(ctx, 30, 10)
+	if err != nil {
+		t.Fatalf("AttackAnalytics(30) failed: %v", err)
+	}
+	if att30.TotalMappedPulses != 2 || att30.DistinctTechniques != 4 {
+		t.Fatalf("unexpected ATT&CK 30d summary: %+v", att30)
+	}
+	execFound := false
+	unmappedFound := false
+	for _, grp := range att30.Tactics {
+		if grp.Tactic == "Execution" {
+			execFound = true
+			if grp.PulseCount != 2 || grp.TechniqueCount != 2 {
+				t.Fatalf("expected Execution tactic to deduplicate p1 & p2 (PulseCount=2, TechCount=2), got %+v", grp)
+			}
+		}
+		if grp.Tactic == models.UnmappedAttackTactic {
+			unmappedFound = true
+		}
+	}
+	if !execFound || !unmappedFound {
+		t.Fatalf("expected both Execution and Unmapped tactics in %+v", att30.Tactics)
+	}
+
+	// 3. IOC Activity (argMax version dedup, soft-deleted inactive=2, recurring includes recurring-hist across windows).
+	ioc30, err := querySvc.IOCActivity(ctx, 30, 10)
+	if err != nil {
+		t.Fatalf("IOCActivity(30) failed: %v", err)
+	}
+	if ioc30.TotalActiveRecords != 5 || ioc30.DistinctActiveCount != 4 || ioc30.InactiveSoftDeleted != 2 {
+		t.Fatalf("unexpected IOCActivity(30) counts (active=5, distinct=4, softDeleted=2): %+v", ioc30)
+	}
+	// Newly observed in 30d: 203.0.113.77, CVE-2026-142748, solo-new.invalid (3);
+	// recurring-hist.invalid was first seen 120d ago -> recurring (not new in 30d)!
+	if ioc30.NewlyObservedCount != 3 || ioc30.RecurringCount != 2 {
+		t.Fatalf("expected newlyObserved=3 and recurring=2 (203.0.113.77 & recurring-hist.invalid), got %+v", ioc30)
+	}
+
+	// 4. Threat Correlation (p1 <-> p2 shares 1 active IOC [203.0.113.77], 1 malware, 1 CVE, 1 ATT&CK; NOT removed.enh.invalid).
+	corr30, err := querySvc.ThreatCorrelation(ctx, 30, 10)
+	if err != nil {
+		t.Fatalf("ThreatCorrelation(30) failed: %v", err)
+	}
+	if corr30.Summary.TotalPairs != 1 || len(corr30.TopPairs) != 1 {
+		t.Fatalf("expected exactly 1 correlated pulse pair in 30d, got %+v", corr30)
+	}
+	pair := corr30.TopPairs[0]
+	if pair.SharedIOCCount != 1 || pair.SharedMalwareCount != 1 || pair.SharedCVECount != 1 || pair.SharedAttackCount != 1 || pair.Score != 15 {
+		t.Fatalf("unexpected correlation breakdown (soft-deleted IOC must be excluded): %+v", pair)
+	}
+}

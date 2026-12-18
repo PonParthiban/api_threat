@@ -39,6 +39,10 @@ type AnalyticsReader interface {
 	TopMalwareFamilies(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
 	TopCountries(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
 	TopIndustries(ctx context.Context, days, limit int) ([]models.CategoryCount, error)
+	CVETrends(ctx context.Context, days, limit int) (models.CVETrendsReport, error)
+	AttackAnalytics(ctx context.Context, days, limit int) (models.AttackAnalyticsReport, error)
+	IOCActivity(ctx context.Context, days, limit int) (models.IOCActivityReport, error)
+	ThreatCorrelation(ctx context.Context, days, limit int) (models.ThreatCorrelationReport, error)
 }
 
 // Store implements both AnalyticsWriter and AnalyticsReader backed by native ClickHouse TCP.

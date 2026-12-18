@@ -4,6 +4,11 @@ export const EMPTY_PULSE_FILTERS = {
   country: "",
   industry: "",
   indicatorType: "",
+  malware: "",
+  cve: "",
+  attackId: "",
+  severity: "",
+  author: "",
   modifiedFrom: "",
   modifiedTo: "",
 };
@@ -18,6 +23,11 @@ export function hasActivePulseFilters(filters) {
       filters.country ||
       filters.industry ||
       filters.indicatorType ||
+      filters.malware ||
+      filters.cve ||
+      filters.attackId ||
+      filters.severity ||
+      filters.author ||
       filters.modifiedFrom ||
       filters.modifiedTo,
   );
@@ -65,6 +75,11 @@ export function matchingQuickRangeDays(filters, now = new Date()) {
 
 const CHIP_DEFS = [
   { key: "q", label: "Search" },
+  { key: "severity", label: "Severity" },
+  { key: "malware", label: "Malware" },
+  { key: "cve", label: "CVE" },
+  { key: "attackId", label: "ATT&CK" },
+  { key: "author", label: "Author" },
   { key: "tag", label: "Tag" },
   { key: "country", label: "Country" },
   { key: "industry", label: "Industry" },

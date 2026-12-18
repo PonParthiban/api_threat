@@ -1,27 +1,36 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertCircle,
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Crosshair,
+  GitBranch,
   Info,
   Layers,
   RefreshCw,
   RotateCcw,
   Search,
   ShieldAlert,
+  Sparkles,
   X,
 } from "lucide-react";
 import {
+  fetchCVETrends,
   fetchHealth,
   fetchIndicatorTypes,
+  fetchIOCActivity,
+  fetchMitreAttackAnalytics,
   fetchPulse,
   fetchPulseFilters,
   fetchPulseIndicators,
+  fetchPulseTimeline,
   fetchPulses,
   fetchPulsesOverTime,
+  fetchRelatedPulses,
+  fetchThreatCorrelations,
   fetchTopCountries,
   fetchTopIndustries,
   fetchTopMalwareFamilies,
@@ -39,12 +48,30 @@ import {
   summarizeBadges,
 } from "./pulseFilters.js";
 import { computeAnalyticsKPIs, formatWindowLabel } from "./analyticsHelpers.js";
+import {
+  formatSeverityLabel,
+  formatTimestamp,
+  severityBadgeClass,
+  tlpBadgeClass,
+} from "./pulseDetailHelpers.js";
 import { Sidebar } from "./components/Sidebar.jsx";
 import { Topbar } from "./components/Topbar.jsx";
 import { AskPanel } from "./components/AskPanel.jsx";
+import { GeoThreatCard } from "./components/GeoThreatCard.jsx";
 import {
+  IndicatorsInvestigationTab,
+  InvestigationOverviewTab,
+  MitreAttackTab,
+  RelatedPulsesTab,
+  TimelineTab,
+} from "./components/PulseInvestigation.jsx";
+import {
+  CVETrendsSection,
   IndicatorTypesDonutCard,
+  IOCActivitySection,
+  MitreAttackSection,
   RankedBarCard,
+  ThreatCorrelationSection,
   TimelineBarChart,
 } from "./components/Charts.jsx";
 import {
@@ -65,21 +92,6 @@ function loadInitialTheme() {
     // Ignore storage access errors.
   }
   return "dark";
-}
-
-function formatTimestamp(ts) {
-  if (!ts) return "—";
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return String(ts);
-  return d.toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC");
-}
-
-function tlpBadgeClass(tlp) {
-  const norm = String(tlp || "").trim().toLowerCase();
-  if (norm === "red") return "ts-tlp ts-tlp-red";
-  if (norm === "amber" || norm === "amber+strict") return "ts-tlp ts-tlp-amber";
-  if (norm === "green") return "ts-tlp ts-tlp-green";
-  return "ts-tlp ts-tlp-white";
 }
 
 function PageSizeControl({ id, value, onChange }) {
@@ -330,8 +342,71 @@ function PulseListView({
   const [filterOpts, setFilterOpts] = useState({
     loading: true,
     error: "",
-    data: { tags: [], countries: [], industries: [], indicator_types: [] },
+    data: {
+      tags: [],
+      countries: [],
+      industries: [],
+      indicator_types: [],
+      malware_families: [],
+      cves: [],
+      attack_ids: [],
+      severities: [],
+      authors: [],
+    },
   });
+  const [expandedRelatedId, setExpandedRelatedId] = useState("");
+  const [relatedState, setRelatedState] = useState({
+    loading: false,
+    error: "",
+    items: [],
+  });
+  const relatedAbortRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (relatedAbortRef.current) {
+        relatedAbortRef.current.abort();
+      }
+    };
+  }, []);
+
+  function handleToggleRelated(pulseId) {
+    if (expandedRelatedId === pulseId) {
+      if (relatedAbortRef.current) {
+        relatedAbortRef.current.abort();
+        relatedAbortRef.current = null;
+      }
+      setExpandedRelatedId("");
+      setRelatedState({ loading: false, error: "", items: [] });
+      return;
+    }
+
+    if (relatedAbortRef.current) {
+      relatedAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    relatedAbortRef.current = controller;
+
+    setExpandedRelatedId(pulseId);
+    setRelatedState({ loading: true, error: "", items: [] });
+
+    fetchRelatedPulses(pulseId, { limit: 5, signal: controller.signal })
+      .then((res) => {
+        setRelatedState({
+          loading: false,
+          error: "",
+          items: Array.isArray(res?.results) ? res.results : [],
+        });
+      })
+      .catch((err) => {
+        if (err.name === "AbortError") return;
+        setRelatedState({
+          loading: false,
+          error: err.message || "Failed to load related pulses",
+          items: [],
+        });
+      });
+  }
 
   useEffect(() => {
     setSearchDraft(filters.q || "");
@@ -460,6 +535,67 @@ function PulseListView({
         </form>
 
         <div className="ts-filter-grid">
+          <label className="ts-filter-field" htmlFor="filter-severity">
+            <span>Severity</span>
+            <select
+              id="filter-severity"
+              className="ts-select"
+              value={filters.severity}
+              onChange={(e) => onFilterChange("severity", e.target.value)}
+            >
+              <option value="">All severities</option>
+              {(filterOpts.data.severities || []).map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {formatSeverityLabel(opt.value)} ({opt.count})
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <SearchableFilterSelect
+            id="filter-malware"
+            label="Malware"
+            allLabel="All malware"
+            value={filters.malware}
+            options={filterOpts.data.malware_families || []}
+            onChange={(val) => onFilterChange("malware", val)}
+          />
+
+          <SearchableFilterSelect
+            id="filter-cve"
+            label="CVE"
+            allLabel="All CVEs"
+            value={filters.cve}
+            options={filterOpts.data.cves || []}
+            onChange={(val) => onFilterChange("cve", val)}
+          />
+
+          <SearchableFilterSelect
+            id="filter-attack-id"
+            label="MITRE ATT&CK"
+            allLabel="All techniques"
+            value={filters.attackId}
+            options={filterOpts.data.attack_ids || []}
+            onChange={(val) => onFilterChange("attackId", val)}
+          />
+
+          <label className="ts-filter-field" htmlFor="filter-author">
+            <span>Author</span>
+            <select
+              id="filter-author"
+              className="ts-select"
+              value={filters.author}
+              onChange={(e) => onFilterChange("author", e.target.value)}
+            >
+              <option value="">All authors</option>
+              {(filterOpts.data.authors || []).map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.value} ({opt.count})
+                </option>
+              ))}
+            </select>
+          </label>
+
           <SearchableFilterSelect
             id="filter-tag"
             label="Tag"
@@ -543,6 +679,20 @@ function PulseListView({
         </div>
       </section>
 
+      <GeoThreatCard
+        countries={filterOpts.data.countries || []}
+        activeCountry={filters.country}
+        loading={filterOpts.loading}
+        onSelectCountry={(countryVal) =>
+          onFilterChange(
+            "country",
+            countryVal && filters.country.toLowerCase() === countryVal.toLowerCase()
+              ? ""
+              : countryVal,
+          )
+        }
+      />
+
       <section className="ts-card" aria-label="Pulse inventory results">
         {filterOpts.error && (
           <p className="ts-warning-inline">
@@ -587,7 +737,7 @@ function PulseListView({
           </div>
         )}
 
-        {state.loading && <TableSkeleton rows={6} cols={5} />}
+        {state.loading && <TableSkeleton rows={6} cols={6} />}
         {!state.loading && state.error && (
           <div className="ts-error-box">
             <AlertCircle size={16} aria-hidden="true" />
@@ -608,6 +758,12 @@ function PulseListView({
                 <thead>
                   <tr>
                     <th scope="col">Pulse &amp; Attribution</th>
+                    <th
+                      scope="col"
+                      title="Heuristic threat assessment based on pulse intelligence signals (not an official CVSS score; excludes TLP)"
+                    >
+                      Severity
+                    </th>
                     <th scope="col">Author</th>
                     <th scope="col">TLP</th>
                     <th scope="col">Active Indicators</th>
@@ -615,32 +771,121 @@ function PulseListView({
                   </tr>
                 </thead>
                 <tbody>
-                  {state.data.results.map((pulse) => (
-                    <tr key={pulse.id}>
-                      <td className="ts-col-pulse">
-                        <button
-                          type="button"
-                          className="ts-btn-link"
-                          onClick={() => onSelectPulse(pulse.id)}
-                        >
-                          {pulse.name || pulse.id}
-                        </button>
-                        <RowMetadataBadges
-                          countries={pulse.targeted_countries}
-                          industries={pulse.industries}
-                          malware={pulse.malware_families}
-                        />
-                      </td>
-                      <td>{pulse.author_name || "—"}</td>
-                      <td>
-                        <span className={tlpBadgeClass(pulse.tlp)}>
-                          {pulse.tlp || "none"}
-                        </span>
-                      </td>
-                      <td className="ts-mono">{pulse.indicator_count}</td>
-                      <td className="ts-mono">{formatTimestamp(pulse.modified)}</td>
-                    </tr>
-                  ))}
+                  {state.data.results.map((pulse) => {
+                    const isRelatedOpen = expandedRelatedId === pulse.id;
+                    return (
+                      <Fragment key={pulse.id}>
+                        <tr>
+                          <td className="ts-col-pulse">
+                            <button
+                              type="button"
+                              className="ts-btn-link"
+                              onClick={() => onSelectPulse(pulse.id)}
+                            >
+                              {pulse.name || pulse.id}
+                            </button>
+                            <RowMetadataBadges
+                              countries={pulse.targeted_countries}
+                              industries={pulse.industries}
+                              malware={pulse.malware_families}
+                            />
+                            <div className="ts-row-actions">
+                              <button
+                                type="button"
+                                className={
+                                  isRelatedOpen
+                                    ? "ts-related-toggle ts-related-toggle-active"
+                                    : "ts-related-toggle"
+                                }
+                                aria-expanded={isRelatedOpen}
+                                onClick={() => handleToggleRelated(pulse.id)}
+                              >
+                                <GitBranch size={12} aria-hidden="true" />
+                                <span>{isRelatedOpen ? "Hide Related" : "Related Pulses"}</span>
+                              </button>
+                            </div>
+                          </td>
+                          <td>
+                            <span
+                              className={severityBadgeClass(pulse.severity)}
+                              title={
+                                Array.isArray(pulse.severity_reasons) && pulse.severity_reasons.length > 0
+                                  ? `Heuristic threat assessment (not an official CVSS score): ${pulse.severity_reasons.join(" · ")}`
+                                  : "Heuristic threat assessment (not an official CVSS score): Insufficient evidence"
+                              }
+                            >
+                              {formatSeverityLabel(pulse.severity)}
+                            </span>
+                          </td>
+                          <td>{pulse.author_name || "—"}</td>
+                          <td>
+                            <span className={tlpBadgeClass(pulse.tlp)}>
+                              {pulse.tlp || "none"}
+                            </span>
+                          </td>
+                          <td className="ts-mono">{pulse.indicator_count}</td>
+                          <td className="ts-mono">{formatTimestamp(pulse.modified)}</td>
+                        </tr>
+
+                        {isRelatedOpen && (
+                          <tr className="ts-related-row">
+                            <td colSpan={6}>
+                              <div className="ts-related-drawer" role="region" aria-label="Related pulses">
+                                {relatedState.loading && (
+                                  <div className="ts-related-status">Detecting related pulses...</div>
+                                )}
+                                {!relatedState.loading && relatedState.error && (
+                                  <div className="ts-error-box">
+                                    <AlertCircle size={14} aria-hidden="true" />
+                                    <span>{relatedState.error}</span>
+                                  </div>
+                                )}
+                                {!relatedState.loading &&
+                                  !relatedState.error &&
+                                  relatedState.items.length === 0 && (
+                                    <div className="ts-related-status">
+                                      No related pulses share active IOCs, malware, CVEs, or ATT&amp;CK techniques with this pulse.
+                                    </div>
+                                  )}
+                                {!relatedState.loading &&
+                                  !relatedState.error &&
+                                  relatedState.items.length > 0 && (
+                                    <div className="ts-related-list">
+                                      {relatedState.items.map((rel) => (
+                                        <div key={rel.pulse.id} className="ts-related-item">
+                                          <div className="ts-related-item-head">
+                                            <button
+                                              type="button"
+                                              className="ts-btn-link"
+                                              onClick={() => onSelectPulse(rel.pulse.id)}
+                                            >
+                                              {rel.pulse.name || rel.pulse.id}
+                                            </button>
+                                            <div className="ts-related-item-meta">
+                                              <span className={severityBadgeClass(rel.pulse.severity)}>
+                                                {formatSeverityLabel(rel.pulse.severity)}
+                                              </span>
+                                              <span className="ts-mono ts-related-score">
+                                                Overlap score: {rel.score}
+                                              </span>
+                                            </div>
+                                          </div>
+                                          <ul className="ts-related-reasons">
+                                            {(rel.reasons || []).map((reason, idx) => (
+                                              <li key={idx}>{reason}</li>
+                                            ))}
+                                          </ul>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </Fragment>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -679,7 +924,15 @@ function BadgeGroup({ label, items, mono = false }) {
   );
 }
 
-function PulseDetailView({ pulseId, backLabel, onBack }) {
+function PulseDetailView({
+  pulseId,
+  backLabel,
+  onBack,
+  onSelectPulse,
+  onOpenAIInvestigate,
+  onOpenInSearchTab,
+}) {
+  const [activeTab, setActiveTab] = useState("overview");
   const [limit, setLimit] = useState(20);
   const [offset, setOffset] = useState(0);
   const [pulseState, setPulseState] = useState({
@@ -692,9 +945,28 @@ function PulseDetailView({ pulseId, backLabel, onBack }) {
     error: "",
     data: { results: [], total: 0, limit: 20, offset: 0 },
   });
+  const [relatedState, setRelatedState] = useState({
+    loading: true,
+    error: "",
+    data: { results: [] },
+  });
+  const [timelineState, setTimelineState] = useState({
+    loading: true,
+    error: "",
+    data: null,
+  });
+  const [selectedIOC, setSelectedIOC] = useState(null);
+  const [iocLookupState, setIocLookupState] = useState({
+    loading: false,
+    error: "",
+    data: null,
+  });
 
   useEffect(() => {
     setOffset(0);
+    setActiveTab("overview");
+    setSelectedIOC(null);
+    setIocLookupState({ loading: false, error: "", data: null });
   }, [pulseId]);
 
   useEffect(() => {
@@ -737,13 +1009,88 @@ function PulseDetailView({ pulseId, backLabel, onBack }) {
     return () => controller.abort();
   }, [pulseId, limit, offset]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    setRelatedState({ loading: true, error: "", data: { results: [] } });
+    setTimelineState({ loading: true, error: "", data: null });
+
+    fetchRelatedPulses(pulseId, { limit: 10, signal: controller.signal })
+      .then((data) => {
+        setRelatedState({ loading: false, error: "", data });
+      })
+      .catch((err) => {
+        if (err.name === "AbortError") return;
+        setRelatedState({
+          loading: false,
+          error: err.message || "Failed to load related pulses",
+          data: { results: [] },
+        });
+      });
+
+    fetchPulseTimeline(pulseId, controller.signal)
+      .then((data) => {
+        setTimelineState({ loading: false, error: "", data });
+      })
+      .catch((err) => {
+        if (err.name === "AbortError") return;
+        setTimelineState({
+          loading: false,
+          error: err.message || "Failed to load pulse timeline",
+          data: null,
+        });
+      });
+
+    return () => controller.abort();
+  }, [pulseId]);
+
+  useEffect(() => {
+    if (!selectedIOC?.indicator) {
+      setIocLookupState({ loading: false, error: "", data: null });
+      return undefined;
+    }
+    const controller = new AbortController();
+    setIocLookupState({ loading: true, error: "", data: null });
+
+    lookupIndicator({
+      value: selectedIOC.indicator,
+      limit: 20,
+      offset: 0,
+      signal: controller.signal,
+    })
+      .then((data) => {
+        setIocLookupState({ loading: false, error: "", data });
+      })
+      .catch((err) => {
+        if (err.name === "AbortError") return;
+        setIocLookupState({
+          loading: false,
+          error: err.message || "Failed to investigate indicator",
+          data: null,
+        });
+      });
+
+    return () => controller.abort();
+  }, [selectedIOC]);
+
+  const pulse = pulseState.pulse;
+  const attackCount = pulse
+    ? (pulse.attack_details || pulse.attack_ids || []).length
+    : 0;
+  const relatedCount = (relatedState.data?.results || []).length;
+  const timelineCount = (timelineState.data?.events || []).length;
+
   return (
-    <>
+    <div className="ts-pulse-investigation">
       <section className="ts-card">
         <div className="ts-detail-top-actions">
           <button type="button" className="ts-btn" onClick={onBack}>
             <ArrowLeft size={14} aria-hidden="true" />
             <span>{backLabel}</span>
+          </button>
+
+          <button type="button" className="ts-btn ts-btn-primary" onClick={onOpenAIInvestigate}>
+            <Sparkles size={14} aria-hidden="true" />
+            <span>AI Investigate</span>
           </button>
         </div>
 
@@ -754,142 +1101,130 @@ function PulseDetailView({ pulseId, backLabel, onBack }) {
             <span>{pulseState.error}</span>
           </div>
         )}
-        {!pulseState.loading && !pulseState.error && pulseState.pulse && (
-          <>
-            <div className="ts-meta-grid">
-              <div>
-                <div className="ts-meta-label">Name</div>
-                <div className="ts-meta-value">{pulseState.pulse.name || "—"}</div>
-              </div>
-              <div>
-                <div className="ts-meta-label">Pulse ID</div>
-                <div className="ts-meta-value ts-mono ts-wrap-break">
-                  {pulseState.pulse.id}
-                </div>
-              </div>
-              <div>
-                <div className="ts-meta-label">Author</div>
-                <div className="ts-meta-value">{pulseState.pulse.author_name || "—"}</div>
-              </div>
-              <div>
-                <div className="ts-meta-label">Adversary</div>
-                <div className="ts-meta-value">{pulseState.pulse.adversary || "—"}</div>
-              </div>
-              <div>
-                <div className="ts-meta-label">TLP</div>
-                <div className="ts-meta-value">
-                  <span className={tlpBadgeClass(pulseState.pulse.tlp)}>
-                    {pulseState.pulse.tlp || "none"}
-                  </span>
-                </div>
-              </div>
-              <div>
-                <div className="ts-meta-label">Active Indicators</div>
-                <div className="ts-meta-value ts-mono">{pulseState.pulse.indicator_count}</div>
-              </div>
-              <div>
-                <div className="ts-meta-label">Modified</div>
-                <div className="ts-meta-value ts-mono">
-                  {formatTimestamp(pulseState.pulse.modified)}
-                </div>
-              </div>
-              <div>
-                <div className="ts-meta-label">Feed Origin</div>
-                <div className="ts-meta-value ts-mono">AlienVault OTX</div>
+        {!pulseState.loading && !pulseState.error && pulse && (
+          <div className="ts-inv-header-summary">
+            <div className="ts-inv-title-row">
+              <h2 className="ts-inv-title">{pulse.name || pulse.id}</h2>
+              <div className="ts-inv-header-badges">
+                <span
+                  className={severityBadgeClass(pulse.severity)}
+                  title={`Heuristic threat assessment (not an official CVSS score): ${(pulse.severity_reasons || []).join(" · ")}`}
+                >
+                  Severity: {formatSeverityLabel(pulse.severity)} ({pulse.severity_score || 0})
+                </span>
+                <span className={tlpBadgeClass(pulse.tlp)} title="TLP information-sharing restriction (separate from threat severity)">
+                  TLP: {pulse.tlp || "none"}
+                </span>
               </div>
             </div>
 
-            <p className="ts-description">
-              {pulseState.pulse.description || "No description provided."}
-            </p>
-
-            <div className="ts-detail-meta-sections">
-              <BadgeGroup label="Tags" items={pulseState.pulse.tags} />
-              <BadgeGroup
-                label="Targeted Countries"
-                items={pulseState.pulse.targeted_countries}
-              />
-              <BadgeGroup label="Industries" items={pulseState.pulse.industries} />
-              <BadgeGroup
-                label="Malware Families"
-                items={pulseState.pulse.malware_families}
-              />
-              <BadgeGroup
-                label="MITRE ATT&CK IDs"
-                items={pulseState.pulse.attack_ids}
-                mono
-              />
+            <div className="ts-inv-quick-stats">
+              <span className="ts-stat-pill ts-mono">ID: {pulse.id}</span>
+              <span className="ts-stat-pill ts-mono">
+                {Number(pulse.indicator_count || 0).toLocaleString()} active IOCs
+              </span>
+              <span className="ts-stat-pill ts-mono">
+                Modified: {formatTimestamp(pulse.modified)}
+              </span>
             </div>
-          </>
+
+            <div className="ts-inv-tablist" role="tablist" aria-label="Pulse investigation sections">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "overview"}
+                className={
+                  activeTab === "overview" ? "ts-inv-tab ts-inv-tab-active" : "ts-inv-tab"
+                }
+                onClick={() => setActiveTab("overview")}
+              >
+                <Info size={14} aria-hidden="true" />
+                <span>Overview</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "indicators"}
+                className={
+                  activeTab === "indicators" ? "ts-inv-tab ts-inv-tab-active" : "ts-inv-tab"
+                }
+                onClick={() => setActiveTab("indicators")}
+              >
+                <Crosshair size={14} aria-hidden="true" />
+                <span>Indicators ({pulse.indicator_count ?? indState.data.total ?? 0})</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "mitre"}
+                className={
+                  activeTab === "mitre" ? "ts-inv-tab ts-inv-tab-active" : "ts-inv-tab"
+                }
+                onClick={() => setActiveTab("mitre")}
+              >
+                <Layers size={14} aria-hidden="true" />
+                <span>MITRE ATT&amp;CK ({attackCount})</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "related"}
+                className={
+                  activeTab === "related" ? "ts-inv-tab ts-inv-tab-active" : "ts-inv-tab"
+                }
+                onClick={() => setActiveTab("related")}
+              >
+                <GitBranch size={14} aria-hidden="true" />
+                <span>Related Pulses ({relatedState.loading ? "…" : relatedCount})</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "timeline"}
+                className={
+                  activeTab === "timeline" ? "ts-inv-tab ts-inv-tab-active" : "ts-inv-tab"
+                }
+                onClick={() => setActiveTab("timeline")}
+              >
+                <Clock size={14} aria-hidden="true" />
+                <span>Timeline ({timelineState.loading ? "…" : timelineCount})</span>
+              </button>
+            </div>
+          </div>
         )}
       </section>
 
-      <section className="ts-card" aria-label="Pulse active indicators">
-        <div className="ts-card-header">
-          <div>
-            <h2 className="ts-card-title">Active Indicators</h2>
-            <p className="ts-card-subtitle">
-              IOCs extracted from AlienVault OTX (excluding soft-deleted rows)
-            </p>
-          </div>
-          <PageSizeControl
-            id="ind-limit"
-            value={limit}
-            onChange={(nextLimit) => {
-              setLimit(nextLimit);
-              setOffset(0);
-            }}
-          />
-        </div>
-
-        {indState.loading && <TableSkeleton rows={5} cols={5} />}
-        {!indState.loading && indState.error && (
-          <div className="ts-error-box">
-            <AlertCircle size={16} aria-hidden="true" />
-            <span>{indState.error}</span>
-          </div>
-        )}
-        {!indState.loading && !indState.error && indState.data.results.length === 0 && (
-          <div className="ts-empty-box">No active indicators for this pulse.</div>
-        )}
-        {!indState.loading && !indState.error && indState.data.results.length > 0 && (
-          <>
-            <div className="ts-table-wrap">
-              <table className="ts-table">
-                <thead>
-                  <tr>
-                    <th scope="col">ID</th>
-                    <th scope="col">Indicator</th>
-                    <th scope="col">Type</th>
-                    <th scope="col">Active</th>
-                    <th scope="col">Created</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {indState.data.results.map((ind) => (
-                    <tr key={ind.id}>
-                      <td className="ts-mono">{ind.id}</td>
-                      <td>
-                        <code className="ts-mono ts-wrap-break">{ind.indicator}</code>
-                      </td>
-                      <td className="ts-mono">{ind.type || "—"}</td>
-                      <td>{ind.is_active ? "Yes" : "No"}</td>
-                      <td className="ts-mono">{formatTimestamp(ind.created)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            <PaginationBar
-              total={indState.data.total}
-              limit={indState.data.limit}
-              offset={indState.data.offset}
-              onPageChange={setOffset}
+      {!pulseState.loading && !pulseState.error && pulse && (
+        <>
+          {activeTab === "overview" && <InvestigationOverviewTab pulse={pulse} />}
+          {activeTab === "indicators" && (
+            <IndicatorsInvestigationTab
+              pulse={pulse}
+              indState={indState}
+              limit={limit}
+              onLimitChange={(nextLimit) => {
+                setLimit(nextLimit);
+                setOffset(0);
+              }}
+              onOffsetChange={setOffset}
+              PageSizeControl={PageSizeControl}
+              PaginationBar={PaginationBar}
+              selectedIOC={selectedIOC}
+              iocLookupState={iocLookupState}
+              onSelectIOC={setSelectedIOC}
+              onClearIOC={() => setSelectedIOC(null)}
+              onSelectPulse={onSelectPulse}
+              onOpenInSearchTab={onOpenInSearchTab}
             />
-          </>
-        )}
-      </section>
-    </>
+          )}
+          {activeTab === "mitre" && <MitreAttackTab pulse={pulse} />}
+          {activeTab === "related" && (
+            <RelatedPulsesTab relatedState={relatedState} onSelectPulse={onSelectPulse} />
+          )}
+          {activeTab === "timeline" && <TimelineTab timelineState={timelineState} />}
+        </>
+      )}
+    </div>
   );
 }
 
@@ -1065,7 +1400,7 @@ function IndicatorSearchView({
   );
 }
 
-function AnalyticsView({ days, limit, reloadNonce }) {
+function AnalyticsView({ days, limit, reloadNonce, onSelectPulse }) {
   const [state, setState] = useState({
     loading: true,
     error: "",
@@ -1075,6 +1410,10 @@ function AnalyticsView({ days, limit, reloadNonce }) {
     malwareFamilies: [],
     countries: [],
     industries: [],
+    cveTrends: null,
+    mitreAttack: null,
+    iocActivity: null,
+    correlations: null,
   });
 
   useEffect(() => {
@@ -1087,19 +1426,39 @@ function AnalyticsView({ days, limit, reloadNonce }) {
       fetchTopMalwareFamilies({ days, limit, signal: controller.signal }),
       fetchTopCountries({ days, limit, signal: controller.signal }),
       fetchTopIndustries({ days, limit, signal: controller.signal }),
+      fetchCVETrends({ days, limit, signal: controller.signal }),
+      fetchMitreAttackAnalytics({ days, limit, signal: controller.signal }),
+      fetchIOCActivity({ days, limit, signal: controller.signal }),
+      fetchThreatCorrelations({ days, limit, signal: controller.signal }),
     ])
-      .then(([timelineRes, typesRes, malwareRes, countriesRes, industriesRes]) => {
-        setState({
-          loading: false,
-          error: "",
-          timeline: timelineRes.results || [],
-          granularity: timelineRes.granularity || (days === 0 ? "month" : "day"),
-          indicatorTypes: typesRes.results || [],
-          malwareFamilies: malwareRes.results || [],
-          countries: countriesRes.results || [],
-          industries: industriesRes.results || [],
-        });
-      })
+      .then(
+        ([
+          timelineRes,
+          typesRes,
+          malwareRes,
+          countriesRes,
+          industriesRes,
+          cveRes,
+          attackRes,
+          iocRes,
+          corrRes,
+        ]) => {
+          setState({
+            loading: false,
+            error: "",
+            timeline: timelineRes.results || [],
+            granularity: timelineRes.granularity || (days === 0 ? "month" : "day"),
+            indicatorTypes: typesRes.results || [],
+            malwareFamilies: malwareRes.results || [],
+            countries: countriesRes.results || [],
+            industries: industriesRes.results || [],
+            cveTrends: cveRes?.data || null,
+            mitreAttack: attackRes?.data || null,
+            iocActivity: iocRes?.data || null,
+            correlations: corrRes?.data || null,
+          });
+        },
+      )
       .catch((err) => {
         if (err.name === "AbortError") return;
         setState((prev) => ({
@@ -1229,6 +1588,16 @@ function AnalyticsView({ days, limit, reloadNonce }) {
               tone="orange"
             />
           </section>
+
+          <IOCActivitySection days={days} limit={limit} data={state.iocActivity} />
+          <CVETrendsSection days={days} limit={limit} data={state.cveTrends} />
+          <MitreAttackSection days={days} limit={limit} data={state.mitreAttack} />
+          <ThreatCorrelationSection
+            days={days}
+            limit={limit}
+            data={state.correlations}
+            onSelectPulse={onSelectPulse}
+          />
         </>
       )}
     </>
@@ -1330,7 +1699,11 @@ export default function App() {
 
   const activeNavTab = screen === "pulse-detail" ? returnScreen : screen;
   const backLabel =
-    returnScreen === "indicator-search" ? "Back to Search Results" : "Back to Pulses";
+    returnScreen === "indicator-search"
+      ? "Back to Search Results"
+      : returnScreen === "analytics"
+        ? "Back to Threat Analytics"
+        : "Back to Pulses";
 
   let topbarControls = null;
   if (screen === "pulses") {
@@ -1439,6 +1812,14 @@ export default function App() {
               pulseId={selectedPulseId}
               backLabel={backLabel}
               onBack={() => setScreen(returnScreen)}
+              onSelectPulse={(nextId) => openPulseDetail(nextId, returnScreen)}
+              onOpenAIInvestigate={() => setAskPanelOpen(true)}
+              onOpenInSearchTab={(val) => {
+                setSearchInput(val);
+                setSubmittedSearch(val);
+                setSearchOffset(0);
+                setScreen("indicator-search");
+              }}
             />
           )}
 
@@ -1463,6 +1844,7 @@ export default function App() {
               days={analyticsDays}
               limit={analyticsLimit}
               reloadNonce={analyticsReloadNonce}
+              onSelectPulse={(id) => openPulseDetail(id, "analytics")}
             />
           )}
           </main>

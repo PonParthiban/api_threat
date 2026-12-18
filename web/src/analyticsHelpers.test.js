@@ -3,9 +3,11 @@ import test from "node:test";
 import {
   computeAnalyticsKPIs,
   formatBucketShortLabel,
+  formatCorrelationSignals,
   formatWindowLabel,
   formatWindowPhrase,
   pickAxisTickIndices,
+  summarizeIOCLifecycle,
 } from "./analyticsHelpers.js";
 
 test("formatWindowLabel and formatWindowPhrase handle fixed and All time windows", () => {
@@ -45,4 +47,40 @@ test("computeAnalyticsKPIs sums pulses/IOCs and selects top leaders", () => {
   assert.equal(kpis.totalActiveIndicators, 52);
   assert.deepEqual(kpis.topType, { name: "IPv4", count: 40 });
   assert.deepEqual(kpis.topMalware, { name: "Cobalt Strike", count: 6 });
+});
+
+test("summarizeIOCLifecycle computes percentages safely and handles empty input", () => {
+  const empty = summarizeIOCLifecycle(null);
+  assert.equal(empty.distinct, 0);
+  assert.equal(empty.recurringPct, 0);
+
+  const summary = summarizeIOCLifecycle({
+    distinct_active_count: 100,
+    newly_observed_count: 25,
+    recurring_count: 40,
+    single_pulse_count: 60,
+    inactive_soft_deleted: 7,
+  });
+  assert.equal(summary.newlyObservedPct, 25);
+  assert.equal(summary.recurringPct, 40);
+  assert.equal(summary.singlePulsePct, 60);
+  assert.equal(summary.inactiveSoftDeleted, 7);
+});
+
+test("formatCorrelationSignals formats shared intelligence reasons without null crashes", () => {
+  assert.deepEqual(formatCorrelationSignals(null), []);
+  const signals = formatCorrelationSignals({
+    shared_ioc_count: 3,
+    shared_malware_count: 1,
+    shared_malware: ["cobalt strike"],
+    shared_cve_count: 2,
+    shared_cves: ["CVE-2026-142748", "CVE-2021-44228"],
+    shared_attack_count: 1,
+    shared_attack_ids: ["T1059"],
+  });
+  assert.equal(signals.length, 4);
+  assert.match(signals[0], /3 shared IOCs/);
+  assert.match(signals[1], /cobalt strike/);
+  assert.match(signals[2], /CVE-2026-142748/);
+  assert.match(signals[3], /T1059/);
 });
