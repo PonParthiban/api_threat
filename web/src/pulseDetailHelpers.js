@@ -13,21 +13,6 @@ export function tlpBadgeClass(tlp) {
   return "ts-tlp ts-tlp-white";
 }
 
-export function severityBadgeClass(sev) {
-  const norm = String(sev || "").trim().toLowerCase();
-  if (norm === "critical") return "ts-sev ts-sev-critical";
-  if (norm === "high") return "ts-sev ts-sev-high";
-  if (norm === "medium") return "ts-sev ts-sev-medium";
-  if (norm === "low") return "ts-sev ts-sev-low";
-  return "ts-sev ts-sev-unknown";
-}
-
-export function formatSeverityLabel(sev) {
-  const norm = String(sev || "").trim().toLowerCase();
-  if (!norm) return "Unknown";
-  return norm.charAt(0).toUpperCase() + norm.slice(1);
-}
-
 export function buildIndicatorRelevanceReasons(lookupData, selectedIndicator, currentPulse) {
   const reasons = [];
   const results = Array.isArray(lookupData?.results) ? lookupData.results : [];

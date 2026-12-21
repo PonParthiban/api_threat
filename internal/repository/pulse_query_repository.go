@@ -242,10 +242,6 @@ func (r *PostgresPulseQueryRepository) GetPulseFilterOptions(ctx context.Context
 	if err != nil {
 		return models.PulseFilterOptions{}, err
 	}
-	severities, err := r.querySeverityOptions(ctx)
-	if err != nil {
-		return models.PulseFilterOptions{}, err
-	}
 	authors, err := r.queryAuthorOptions(ctx)
 	if err != nil {
 		return models.PulseFilterOptions{}, err
@@ -259,7 +255,6 @@ func (r *PostgresPulseQueryRepository) GetPulseFilterOptions(ctx context.Context
 		MalwareFamilies: malware,
 		CVEs:            cves,
 		AttackIDs:       attackIDs,
-		Severities:      severities,
 		Authors:         authors,
 	}, nil
 }
@@ -314,26 +309,6 @@ func (r *PostgresPulseQueryRepository) queryCVEFilterOptions(ctx context.Context
 		LIMIT 200
 	`
 	return r.scanFilterOptions(ctx, query, "cves")
-}
-
-func (r *PostgresPulseQueryRepository) querySeverityOptions(ctx context.Context) ([]models.FilterOption, error) {
-	sevSQL := models.PulseSeverityLabelSQL("p")
-	query := fmt.Sprintf(`
-		SELECT sev AS value, COUNT(*) AS pulse_count
-		FROM (
-			SELECT %s AS sev
-			FROM public.pulses p
-		) s
-		GROUP BY sev
-		ORDER BY CASE sev
-			WHEN 'critical' THEN 1
-			WHEN 'high' THEN 2
-			WHEN 'medium' THEN 3
-			WHEN 'low' THEN 4
-			ELSE 5
-		END ASC
-	`, sevSQL)
-	return r.scanFilterOptions(ctx, query, "severities")
 }
 
 func (r *PostgresPulseQueryRepository) queryAuthorOptions(ctx context.Context) ([]models.FilterOption, error) {
@@ -615,14 +590,6 @@ func buildPulseFilterWhere(filters models.PulseFilterParams) (string, []any) {
 		args = append(args, atk)
 		clauses = append(clauses, fmt.Sprintf(
 			"EXISTS (SELECT 1 FROM unnest(p.attack_ids) AS ak WHERE LOWER(TRIM(ak)) = LOWER($%d))",
-			len(args),
-		))
-	}
-	if sev := strings.TrimSpace(filters.Severity); sev != "" {
-		args = append(args, sev)
-		clauses = append(clauses, fmt.Sprintf(
-			"%s = LOWER($%d)",
-			models.PulseSeverityLabelSQL("p"),
 			len(args),
 		))
 	}
@@ -922,7 +889,6 @@ func ensurePulseRecordSlices(rec *models.PulseRecord) {
 	if rec.AttackIDs == nil {
 		rec.AttackIDs = []string{}
 	}
-	models.PopulatePulseSeverity(rec)
 }
 
 // GetIndicatorSummary returns aggregate first/last seen timestamps, pulse reach, and observed types

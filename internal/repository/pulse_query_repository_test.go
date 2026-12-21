@@ -515,45 +515,7 @@ func TestIntegration_SeveritySQLConsistencyAndNewFiltersAndRelatedPulses(t *test
 		t.Fatalf("soft-delete indicator failed: %v", err)
 	}
 
-	// Verify 100% SQL vs Go severity parity for all 5 levels and TLP independence in SQL.
-	for _, want := range []struct {
-		level       string
-		expectedIDs []string
-	}{
-		{models.SeverityUnknown, []string{pUnk, pRedOnly}},
-		{models.SeverityLow, []string{pLow, pLowRedTLP}},
-		{models.SeverityMedium, []string{pMed}},
-		{models.SeverityHigh, []string{pHigh}},
-		{models.SeverityCritical, []string{pCrit}},
-	} {
-		rows, total, err := queryRepo.ListPulses(ctx, models.PulseFilterParams{Severity: want.level}, 20, 0)
-		if err != nil {
-			t.Fatalf("ListPulses severity=%s failed: %v", want.level, err)
-		}
-		byID := make(map[string]models.PulseRecord, len(rows))
-		for _, rec := range rows {
-			expectedGo := models.ClassifyPulseSeverity(rec)
-			if rec.Severity != want.level || rec.Severity != expectedGo.Severity || rec.SeverityScore != expectedGo.Score {
-				t.Fatalf("SQL/Go severity mismatch for %s: SQL=%s Go=%+v", rec.ID, rec.Severity, expectedGo)
-			}
-			byID[rec.ID] = rec
-		}
-		if total < len(want.expectedIDs) {
-			t.Fatalf("expected at least %d rows for SQL filter severity=%s, got total=%d rows=%+v", len(want.expectedIDs), want.level, total, rows)
-		}
-		for _, expID := range want.expectedIDs {
-			if _, ok := byID[expID]; !ok {
-				t.Fatalf("expected %s in SQL filter severity=%s, got rows=%+v", expID, want.level, rows)
-			}
-		}
-		if want.level == models.SeverityLow {
-			if byID[pLow].SeverityScore != byID[pLowRedTLP].SeverityScore {
-				t.Fatalf("expected identical SQL/Go score across white/red TLP: white=%d red=%d", byID[pLow].SeverityScore, byID[pLowRedTLP].SeverityScore)
-			}
-		}
-	}
-
-	// Verify malware, CVE, ATT&CK, author filters and option counts.
+	// Verify malware, CVE, ATT&CK, author filters and option counts (without removed Severity field).
 	rows, total, err := queryRepo.ListPulses(ctx, models.PulseFilterParams{
 		Malware:  "COBALT STRIKE",
 		CVE:      "cve-2026-142748",
@@ -571,8 +533,8 @@ func TestIntegration_SeveritySQLConsistencyAndNewFiltersAndRelatedPulses(t *test
 	if err != nil {
 		t.Fatalf("GetPulseFilterOptions failed: %v", err)
 	}
-	if len(opts.Severities) != 5 || len(opts.MalwareFamilies) == 0 || len(opts.CVEs) == 0 || len(opts.AttackIDs) == 0 || len(opts.Authors) == 0 {
-		t.Fatalf("expected populated new filter option slices, got %+v", opts)
+	if len(opts.MalwareFamilies) == 0 || len(opts.CVEs) == 0 || len(opts.AttackIDs) == 0 || len(opts.Authors) == 0 {
+		t.Fatalf("expected populated filter option slices, got %+v", opts)
 	}
 
 	// Verify Related Pulses excludes self, excludes soft-deleted IOC overlap, and explains exact shared signals.
@@ -696,5 +658,192 @@ func TestIntegration_IndicatorSummaryAndPulseTimeline(t *testing.T) {
 	}
 	if _, err := queryRepo.GetPulseTimeline(ctx, "does-not-exist-"+suffix); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for unknown pulse timeline, got %v", err)
+	}
+}
+
+func TestIntegration_CombinedIndustryAndIndicatorTypeFilter(t *testing.T) {
+	pool := openTestPool(t)
+	writeRepo := NewPulseRepository(pool)
+	queryRepo := NewPulseQueryRepository(pool)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	pMatch := "combo-match-" + suffix
+	pWrongInd := "combo-wrongind-" + suffix
+	pWrongType := "combo-wrongtype-" + suffix
+	pSoftDeletedType := "combo-softdel-" + suffix
+	for _, id := range []string{pMatch, pWrongInd, pWrongType, pSoftDeletedType} {
+		cleanupTestPulse(t, pool, id)
+	}
+
+	seeds := []models.Pulse{
+		{
+			ID:         pMatch,
+			Name:       "Finance + IPv4 Match",
+			Industries: []string{"Finance"},
+			Modified:   "2026-05-01T10:00:00Z",
+			Indicators: []models.Indicator{
+				{ID: 9501, Indicator: "198.51.100.10", Type: "IPv4", IsActive: 1, Created: "2026-05-01T10:00:00Z"},
+			},
+		},
+		{
+			ID:         pWrongInd,
+			Name:       "Healthcare + IPv4 Only",
+			Industries: []string{"Healthcare"},
+			Modified:   "2026-05-02T10:00:00Z",
+			Indicators: []models.Indicator{
+				{ID: 9502, Indicator: "198.51.100.11", Type: "IPv4", IsActive: 1, Created: "2026-05-02T10:00:00Z"},
+			},
+		},
+		{
+			ID:         pWrongType,
+			Name:       "Finance + domain Only",
+			Industries: []string{"Finance"},
+			Modified:   "2026-05-03T10:00:00Z",
+			Indicators: []models.Indicator{
+				{ID: 9503, Indicator: "finance-only.invalid", Type: "domain", IsActive: 1, Created: "2026-05-03T10:00:00Z"},
+			},
+		},
+		{
+			ID:         pSoftDeletedType,
+			Name:       "Finance + Soft-Deleted IPv4",
+			Industries: []string{"Finance"},
+			Modified:   "2026-05-04T10:00:00Z",
+			Indicators: []models.Indicator{
+				{ID: 9504, Indicator: "198.51.100.12", Type: "IPv4", IsActive: 1, Created: "2026-05-04T10:00:00Z"},
+			},
+		},
+	}
+	for _, pulse := range seeds {
+		if err := writeRepo.SavePulseWithIndicators(ctx, pulse); err != nil {
+			t.Fatalf("seed pulse %s failed: %v", pulse.ID, err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `UPDATE public.indicators SET removed_at = NOW() WHERE pulse_id = $1 AND id = 9504`, pSoftDeletedType); err != nil {
+		t.Fatalf("soft-delete indicator failed: %v", err)
+	}
+
+	rows, total, err := queryRepo.ListPulses(ctx, models.PulseFilterParams{
+		Industry:      "FINANCE",
+		IndicatorType: "ipv4",
+	}, 20, 0)
+	if err != nil {
+		t.Fatalf("ListPulses(Finance + ipv4) failed: %v", err)
+	}
+	if total != 1 || len(rows) != 1 || rows[0].ID != pMatch {
+		t.Fatalf("expected strictly %s matching Finance AND active IPv4, got total=%d rows=%+v", pMatch, total, rows)
+	}
+}
+
+func TestIntegration_PulseQueryRepository_SearchCombinedWithThreeFilters(t *testing.T) {
+	pool := openTestPool(t)
+	writeRepo := NewPulseRepository(pool)
+	queryRepo := NewPulseQueryRepository(pool)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	pMatch := "comb4-match-" + suffix
+	pWrongCountry := "comb4-country-" + suffix
+	pWrongIndustry := "comb4-industry-" + suffix
+	pWrongType := "comb4-type-" + suffix
+	pWrongSearch := "comb4-search-" + suffix
+	for _, id := range []string{pMatch, pWrongCountry, pWrongIndustry, pWrongType, pWrongSearch} {
+		cleanupTestPulse(t, pool, id)
+	}
+
+	seeds := []models.Pulse{
+		{
+			ID:                pMatch,
+			Name:              "Combined Four Filter Campaign",
+			Description:       "Aadhar telemetry exfiltration campaign",
+			TargetedCountries: []string{"India"},
+			Industries:        []string{"Finance", "Government"},
+			Tags:              []string{"banking trojan"},
+			Modified:          "2026-06-01T10:00:00Z",
+			Indicators: []models.Indicator{
+				{ID: 9601, Indicator: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Type: "FileHash-SHA1", IsActive: 1, Created: "2026-06-01T10:00:00Z"},
+			},
+		},
+		{
+			ID:                pWrongCountry,
+			Name:              "Wrong Country Campaign",
+			Description:       "Aadhar reference in another region",
+			TargetedCountries: []string{"American Samoa"},
+			Industries:        []string{"Finance"},
+			Modified:          "2026-06-02T10:00:00Z",
+			Indicators: []models.Indicator{
+				{ID: 9602, Indicator: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Type: "FileHash-SHA1", IsActive: 1, Created: "2026-06-02T10:00:00Z"},
+			},
+		},
+		{
+			ID:                pWrongIndustry,
+			Name:              "Wrong Industry Campaign",
+			Description:       "Aadhar reference in business services",
+			TargetedCountries: []string{"India"},
+			Industries:        []string{"Business Services"},
+			Modified:          "2026-06-03T10:00:00Z",
+			Indicators: []models.Indicator{
+				{ID: 9603, Indicator: "cccccccccccccccccccccccccccccccccccccccc", Type: "FileHash-SHA1", IsActive: 1, Created: "2026-06-03T10:00:00Z"},
+			},
+		},
+		{
+			ID:                pWrongType,
+			Name:              "Wrong Indicator Type Campaign",
+			Description:       "Aadhar reference without SHA1",
+			TargetedCountries: []string{"India"},
+			Industries:        []string{"Finance"},
+			Modified:          "2026-06-04T10:00:00Z",
+			Indicators: []models.Indicator{
+				{ID: 9604, Indicator: "no-sha1.invalid", Type: "domain", IsActive: 1, Created: "2026-06-04T10:00:00Z"},
+			},
+		},
+		{
+			ID:                pWrongSearch,
+			Name:              "Unrelated Telemetry",
+			Description:       "No matching keyword here",
+			TargetedCountries: []string{"India"},
+			Industries:        []string{"Finance"},
+			Modified:          "2026-06-05T10:00:00Z",
+			Indicators: []models.Indicator{
+				{ID: 9605, Indicator: "dddddddddddddddddddddddddddddddddddddddd", Type: "FileHash-SHA1", IsActive: 1, Created: "2026-06-05T10:00:00Z"},
+			},
+		},
+	}
+	for _, pulse := range seeds {
+		if err := writeRepo.SavePulseWithIndicators(ctx, pulse); err != nil {
+			t.Fatalf("seed pulse %s failed: %v", pulse.ID, err)
+		}
+	}
+
+	// Search text combined with country + industry + indicator_type (AND) returns strictly pMatch.
+	rows, total, err := queryRepo.ListPulses(ctx, models.PulseFilterParams{
+		Search:        "aadhar",
+		Country:       "india",
+		Industry:      "finance",
+		IndicatorType: "filehash-sha1",
+	}, 20, 0)
+	if err != nil {
+		t.Fatalf("ListPulses(q + country + industry + indicator_type) failed: %v", err)
+	}
+	if total != 1 || len(rows) != 1 || rows[0].ID != pMatch {
+		t.Fatalf("expected strictly %s on 4-filter AND query, got total=%d rows=%+v", pMatch, total, rows)
+	}
+
+	// Disjoint combination across all 4 filters returns 0 cleanly.
+	zeroRows, zeroTotal, err := queryRepo.ListPulses(ctx, models.PulseFilterParams{
+		Search:        "aadhar",
+		Country:       "american samoa",
+		Industry:      "business services",
+		IndicatorType: "filehash-sha1",
+	}, 20, 0)
+	if err != nil {
+		t.Fatalf("ListPulses(disjoint 4 filters) failed: %v", err)
+	}
+	if zeroTotal != 0 || len(zeroRows) != 0 {
+		t.Fatalf("expected 0 results for disjoint 4-filter query, got total=%d rows=%+v", zeroTotal, zeroRows)
 	}
 }

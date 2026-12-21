@@ -410,3 +410,65 @@ func TestLoadOllamaConfig_DefaultsOverridesAndValidation(t *testing.T) {
 		t.Fatal("expected error for invalid RETRIEVAL_URL scheme")
 	}
 }
+
+func TestLoadOllamaConfig_CloudProvidersNVIDIAAndMoonshot(t *testing.T) {
+	t.Setenv("OLLAMA_URL", "")
+	t.Setenv("OLLAMA_MODEL", "")
+	t.Setenv("OLLAMA_TIMEOUT", "")
+	t.Setenv("OLLAMA_KEEP_ALIVE", "")
+	t.Setenv("OLLAMA_NUM_CTX", "")
+	t.Setenv("NVIDIA_API_KEY", "")
+	t.Setenv("NVIDIA_BASE_URL", "")
+	t.Setenv("NVIDIA_MODEL", "")
+	t.Setenv("MOONSHOT_API_KEY", "")
+	t.Setenv("MOONSHOT_BASE_URL", "")
+	t.Setenv("MOONSHOT_MODEL", "")
+
+	// When keys are missing, cloud providers are disabled (Enabled=false) without failing config load.
+	noKeysCfg, err := LoadOllamaConfig("127.0.0.1:8080")
+	if err != nil {
+		t.Fatalf("LoadOllamaConfig without cloud keys failed: %v", err)
+	}
+	if noKeysCfg.NVIDIA.Enabled || noKeysCfg.Moonshot.Enabled {
+		t.Fatalf("expected cloud providers disabled when keys are missing, got nvidia=%v moonshot=%v", noKeysCfg.NVIDIA.Enabled, noKeysCfg.Moonshot.Enabled)
+	}
+	if noKeysCfg.NVIDIA.BaseURL != DefaultNVIDIABaseURL || noKeysCfg.Moonshot.BaseURL != DefaultMoonshotBaseURL {
+		t.Fatalf("unexpected default cloud base URLs: nvidia=%q moonshot=%q", noKeysCfg.NVIDIA.BaseURL, noKeysCfg.Moonshot.BaseURL)
+	}
+
+	// If NVIDIA_API_KEY is present without NVIDIA_MODEL, NVIDIA stays disabled cleanly (no guessed default model).
+	t.Setenv("NVIDIA_API_KEY", "nvapi_test_key")
+	t.Setenv("NVIDIA_MODEL", "")
+	noModelCfg, err := LoadOllamaConfig("127.0.0.1:8080")
+	if err != nil {
+		t.Fatalf("LoadOllamaConfig with NVIDIA_API_KEY and empty NVIDIA_MODEL failed: %v", err)
+	}
+	if noModelCfg.NVIDIA.Enabled || noModelCfg.NVIDIA.Model != "" {
+		t.Fatalf("expected NVIDIA disabled with no guessed model when NVIDIA_MODEL is empty, got %+v", noModelCfg.NVIDIA)
+	}
+
+	// Populated keys & custom URL/model enable both providers cleanly.
+	t.Setenv("NVIDIA_API_KEY", "nvapi_test_key")
+	t.Setenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1/")
+	t.Setenv("NVIDIA_MODEL", "moonshotai/kimi-k2-instruct")
+	t.Setenv("MOONSHOT_API_KEY", "msk_test_key")
+	t.Setenv("MOONSHOT_BASE_URL", "https://api.moonshot.ai/v1/")
+	t.Setenv("MOONSHOT_MODEL", "kimi-k2-0711-preview")
+
+	withKeysCfg, err := LoadOllamaConfig("127.0.0.1:8080")
+	if err != nil {
+		t.Fatalf("LoadOllamaConfig with cloud keys failed: %v", err)
+	}
+	if !withKeysCfg.NVIDIA.Enabled || withKeysCfg.NVIDIA.BaseURL != "https://integrate.api.nvidia.com/v1" || withKeysCfg.NVIDIA.Model != "moonshotai/kimi-k2-instruct" {
+		t.Fatalf("unexpected NVIDIA config: %+v", withKeysCfg.NVIDIA)
+	}
+	if !withKeysCfg.Moonshot.Enabled || withKeysCfg.Moonshot.BaseURL != "https://api.moonshot.ai/v1" || withKeysCfg.Moonshot.Model != "kimi-k2-0711-preview" {
+		t.Fatalf("unexpected Moonshot config: %+v", withKeysCfg.Moonshot)
+	}
+
+	// Invalid cloud URL fails clearly.
+	t.Setenv("NVIDIA_BASE_URL", "https://user:pass@integrate.api.nvidia.com/v1")
+	if _, err := LoadOllamaConfig("127.0.0.1:8080"); err == nil {
+		t.Fatal("expected error for NVIDIA_BASE_URL with embedded userinfo")
+	}
+}

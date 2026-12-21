@@ -80,8 +80,10 @@ func main() {
 	var aiService services.AIService
 	ollamaCfg, err := config.LoadOllamaConfig(cfg.ListenAddr)
 	if err != nil {
-		log.Printf("Ollama AI configuration invalid (Ask ThreatScope disabled): %v", err)
+		log.Printf("AI configuration invalid (Ask ThreatScope disabled): %v", err)
 	} else {
+		var providers []services.AIProviderRegistration
+
 		ollamaClient, clientErr := clients.NewHTTPOllamaClient(
 			ollamaCfg.BaseURL,
 			ollamaCfg.Model,
@@ -90,18 +92,54 @@ func main() {
 			ollamaCfg.NumCtx,
 		)
 		if clientErr != nil {
-			log.Printf("Ollama client init failed (Ask ThreatScope disabled): %v", clientErr)
+			log.Printf("Ollama client init failed: %v", clientErr)
 		} else {
-			aiService = services.NewOllamaAIServiceWithRetrieval(
-				queryService,
-				ollamaClient,
-				retrievalClient,
-				ollamaCfg.Model,
-				ollamaCfg.Timeout,
-				ollamaCfg.KeepAlive,
-				ollamaCfg.NumCtx,
-			)
+			providers = append(providers, services.AIProviderRegistration{
+				ID:     services.AIProviderOllama,
+				Label:  services.AIProviderLabelOllama,
+				Model:  ollamaCfg.Model,
+				Cloud:  false,
+				Client: ollamaClient,
+			})
 		}
+
+		registerCloudProvider := func(id, label string, cCfg config.CloudAIProviderConfig) {
+			if !cCfg.Enabled {
+				return
+			}
+			cloudClient, cErr := clients.NewHTTPOpenAICompatClient(clients.OpenAICompatConfig{
+				Provider:        id,
+				BaseURL:         cCfg.BaseURL,
+				APIKey:          cCfg.APIKey,
+				Model:           cCfg.Model,
+				Timeout:         ollamaCfg.Timeout,
+				DisableThinking: id == services.AIProviderNVIDIA,
+			})
+			if cErr != nil {
+				log.Printf("Cloud AI provider %s init failed: %v", id, cErr)
+				return
+			}
+			providers = append(providers, services.AIProviderRegistration{
+				ID:     id,
+				Label:  label,
+				Model:  cCfg.Model,
+				Cloud:  true,
+				Client: cloudClient,
+			})
+		}
+
+		registerCloudProvider(services.AIProviderMoonshot, services.AIProviderLabelMoonshot, ollamaCfg.Moonshot)
+		registerCloudProvider(services.AIProviderNVIDIA, services.AIProviderLabelNVIDIA, ollamaCfg.NVIDIA)
+
+		aiService = services.NewMultiProviderAIServiceWithAnalytics(
+			queryService,
+			retrievalClient,
+			analyticsService,
+			providers,
+			ollamaCfg.Timeout,
+			ollamaCfg.KeepAlive,
+			ollamaCfg.NumCtx,
+		)
 	}
 
 	uiFS, hasUI := web.DistFS()

@@ -2,6 +2,64 @@ import { EMPTY_PULSE_FILTERS } from "./pulseFilters.js";
 
 export const DEFAULT_AI_SERVER_TIMEOUT_SEC = 120;
 export const BROWSER_TIMEOUT_BUFFER_MS = 15000;
+export const CLOUD_PROVIDER_DATA_NOTICE =
+  "Cloud AI notice: your question and bounded OTX pulse excerpts will be sent to the selected external provider API.";
+
+export function normalizeAvailableProviders(status) {
+  const raw = Array.isArray(status?.providers) ? status.providers : [];
+  const configured = raw.filter(
+    (p) => p && typeof p.id === "string" && p.id.trim() !== "" && p.configured !== false,
+  );
+  if (configured.length > 0) {
+    return configured.map((p) => ({
+      id: p.id.trim(),
+      label: p.label || p.id.trim(),
+      model: p.model || "",
+      cloud: Boolean(p.cloud),
+      configured: true,
+    }));
+  }
+  return [
+    {
+      id: "ollama",
+      label: "Local (Ollama)",
+      model: status?.model || "qwen3.5:4b",
+      cloud: false,
+      configured: Boolean(status?.configured ?? true),
+    },
+  ];
+}
+
+export function resolveSelectedProvider(status, currentId = "") {
+  const providers = normalizeAvailableProviders(status);
+  if (currentId && providers.some((p) => p.id === currentId)) {
+    return currentId;
+  }
+  const def = status?.default_provider;
+  if (def && providers.some((p) => p.id === def)) {
+    return def;
+  }
+  return providers[0]?.id || "ollama";
+}
+
+export function findProviderMeta(status, selectedId) {
+  const providers = normalizeAvailableProviders(status);
+  return providers.find((p) => p.id === selectedId) || providers[0];
+}
+
+export function formatAskPathBadge(askResult) {
+  if (!askResult) return "";
+  if (askResult.path === "analytics") {
+    return "Answered from live analytics";
+  }
+  if (askResult.path === "mixed") {
+    return "Use Search or Analytics";
+  }
+  if (askResult.path === "no_results" || askResult.no_results) {
+    return "No matching pulses";
+  }
+  return "Answered from retrieved pulses";
+}
 
 export const DRAFT_FIELD_DEFS = [
   { key: "q", label: "Keyword (q)", type: "text", optionKey: null },
@@ -77,5 +135,50 @@ export function draftToPulseFiltersPatch(draft) {
     indicatorType: String(d.indicatorType || "").trim(),
     modifiedFrom: String(d.modifiedFrom || "").trim(),
     modifiedTo: String(d.modifiedTo || "").trim(),
+  };
+}
+
+export function formatTraceDuration(ms) {
+  const num = Number(ms);
+  if (!Number.isFinite(num) || num < 0) return "—";
+  if (num >= 1000) {
+    return `${(num / 1000).toFixed(2)} s`;
+  }
+  return `${Math.round(num)} ms`;
+}
+
+export function formatTraceTokens(usage) {
+  if (!usage || !usage.available) {
+    return "Not reported by provider";
+  }
+  const p = Number(usage.prompt_tokens || 0);
+  const c = Number(usage.completion_tokens || 0);
+  const t = Number(usage.total_tokens || p + c);
+  return `prompt ${p} · completion ${c} · total ${t}`;
+}
+
+export function getTraceVisibleSections(trace) {
+  if (!trace || typeof trace !== "object") {
+    return {
+      request: false,
+      classification: false,
+      retrieval: false,
+      analytics: false,
+      llmInput: false,
+      llmOutput: false,
+      validation: false,
+      finalAnswer: false,
+    };
+  }
+  const calls = Array.isArray(trace.llm_calls) ? trace.llm_calls : [];
+  return {
+    request: Boolean(trace.request),
+    classification: Boolean(trace.classification),
+    retrieval: Boolean(trace.retrieval),
+    analytics: Boolean(trace.analytics),
+    llmInput: calls.length > 0,
+    llmOutput: calls.length > 0,
+    validation: Boolean(calls.length > 0 || trace.classification || trace.analytics),
+    finalAnswer: Boolean(trace.final),
   };
 }

@@ -11,8 +11,10 @@ import {
   RotateCcw,
   ShieldAlert,
   Sparkles,
+  Terminal,
   X,
 } from "lucide-react";
+import { AskTraceInspector } from "./AskTraceInspector.jsx";
 import {
   aiAskQuestion,
   aiExplainPulse,
@@ -23,11 +25,16 @@ import {
 import { EMPTY_PULSE_FILTERS } from "../pulseFilters.js";
 import {
   buildEditableDraftChips,
+  CLOUD_PROVIDER_DATA_NOTICE,
   computeBrowserAITimeoutMs,
   DRAFT_FIELD_DEFS,
   draftFromAIResponse,
   draftToPulseFiltersPatch,
+  findProviderMeta,
+  formatAskPathBadge,
+  normalizeAvailableProviders,
   removeDraftChip,
+  resolveSelectedProvider,
   updateDraftChipValue,
 } from "../askHelpers.js";
 
@@ -35,6 +42,8 @@ const INITIAL_AI_STATUS = {
   configured: true,
   busy: false,
   model: "qwen3.5:4b",
+  default_provider: "ollama",
+  providers: [],
   timeout_seconds: 120,
   num_ctx: 4096,
 };
@@ -49,6 +58,7 @@ export function AskPanel({
 }) {
   const [tab, setTab] = useState(screen === "pulse-detail" ? "explain" : "ask");
   const [aiStatus, setAiStatus] = useState(INITIAL_AI_STATUS);
+  const [selectedProvider, setSelectedProvider] = useState("ollama");
   const [filterOptions, setFilterOptions] = useState({
     tags: [],
     countries: [],
@@ -65,6 +75,7 @@ export function AskPanel({
   const [askLoading, setAskLoading] = useState(false);
   const [askError, setAskError] = useState("");
   const [askResult, setAskResult] = useState(null);
+  const [showTrace, setShowTrace] = useState(false);
 
   // Search state
   const [question, setQuestion] = useState("");
@@ -81,6 +92,7 @@ export function AskPanel({
 
   const activeAbortRef = useRef(null);
   const cancelReasonRef = useRef("");
+  const lastAskParamsRef = useRef(null);
 
   useEffect(() => {
     if (screen === "pulse-detail" && selectedPulseId) {
@@ -102,7 +114,10 @@ export function AskPanel({
     const controller = new AbortController();
     fetchAIStatus(controller.signal)
       .then((data) => {
-        if (data) setAiStatus((prev) => ({ ...prev, ...data }));
+        if (data) {
+          setAiStatus((prev) => ({ ...prev, ...data }));
+          setSelectedProvider((prev) => resolveSelectedProvider(data, prev));
+        }
       })
       .catch(() => {
         // Keep defaults if status check cannot complete; panel stays non-blocking.
@@ -170,11 +185,12 @@ export function AskPanel({
     try {
       const resp = await aiSearchFilters({
         question: trimmed,
+        provider: selectedProvider,
         signal: controller.signal,
       });
       setDraftFilters(draftFromAIResponse(resp?.filters));
       setSearchMeta({
-        model: resp?.model || aiStatus.model,
+        model: resp?.model || activeProviderMeta.model || aiStatus.model,
         notes: resp?.notes || "",
         unapplied: Array.isArray(resp?.unapplied) ? resp.unapplied : [],
         aiGenerated: resp?.ai_generated !== false,
@@ -183,7 +199,7 @@ export function AskPanel({
       if (err.name === "AbortError") {
         if (cancelReasonRef.current === "timeout") {
           setSearchError(
-            `Browser waited ${Math.round(timeoutMs / 1000)}s and timed out before Ollama finished.`,
+            `Browser waited ${Math.round(timeoutMs / 1000)}s and timed out before ${activeProviderMeta.label} finished.`,
           );
         } else {
           setSearchError("AI filter request cancelled.");
@@ -224,6 +240,7 @@ export function AskPanel({
     try {
       const resp = await aiExplainPulse({
         pulseId: selectedPulseId,
+        provider: selectedProvider,
         signal: controller.signal,
       });
       setExplainResult(resp);
@@ -231,7 +248,7 @@ export function AskPanel({
       if (err.name === "AbortError") {
         if (cancelReasonRef.current === "timeout") {
           setExplainError(
-            `Browser waited ${Math.round(timeoutMs / 1000)}s and timed out before Ollama finished.`,
+            `Browser waited ${Math.round(timeoutMs / 1000)}s and timed out before ${activeProviderMeta.label} finished.`,
           );
         } else {
           setExplainError("Pulse explanation cancelled.");
@@ -248,10 +265,8 @@ export function AskPanel({
     }
   }
 
-  async function handleSubmitAsk(e) {
-    e.preventDefault();
-    const trimmed = askQuestion.trim();
-    if (!trimmed || askLoading || searchLoading || explainLoading) return;
+  async function executeAsk(params, includeTraceFlag) {
+    if (!params?.question || askLoading || searchLoading || explainLoading) return;
 
     if (activeAbortRef.current) {
       cancelReasonRef.current = "replaced";
@@ -268,16 +283,19 @@ export function AskPanel({
       controller.abort();
     }, timeoutMs);
 
+    lastAskParamsRef.current = params;
     setAskLoading(true);
     setAskError("");
 
     try {
       const resp = await aiAskQuestion({
-        question: trimmed,
-        country: askCountry,
-        industry: askIndustry,
-        modifiedFrom: askFrom,
-        modifiedTo: askTo,
+        question: params.question,
+        provider: params.provider,
+        country: params.country,
+        industry: params.industry,
+        modifiedFrom: params.modifiedFrom,
+        modifiedTo: params.modifiedTo,
+        includeTrace: Boolean(includeTraceFlag),
         signal: controller.signal,
       });
       setAskResult(resp);
@@ -285,7 +303,7 @@ export function AskPanel({
       if (err.name === "AbortError") {
         if (cancelReasonRef.current === "timeout") {
           setAskError(
-            `Browser waited ${Math.round(timeoutMs / 1000)}s and timed out before Ollama finished.`,
+            `Browser waited ${Math.round(timeoutMs / 1000)}s and timed out before ${activeProviderMeta.label} finished.`,
           );
         } else {
           setAskError("Ask request cancelled.");
@@ -302,6 +320,39 @@ export function AskPanel({
     }
   }
 
+  async function handleSubmitAsk(e) {
+    e.preventDefault();
+    const trimmed = askQuestion.trim();
+    if (!trimmed) return;
+    await executeAsk(
+      {
+        question: trimmed,
+        provider: selectedProvider,
+        country: askCountry,
+        industry: askIndustry,
+        modifiedFrom: askFrom,
+        modifiedTo: askTo,
+      },
+      showTrace,
+    );
+  }
+
+  function handleToggleTrace() {
+    const next = !showTrace;
+    setShowTrace(next);
+    if (next && askResult && !askResult.trace && lastAskParamsRef.current && !isBusy) {
+      executeAsk(
+        {
+          ...lastAskParamsRef.current,
+          provider: selectedProvider || lastAskParamsRef.current.provider,
+        },
+        true,
+      );
+    }
+  }
+
+  const availableProviders = normalizeAvailableProviders(aiStatus);
+  const activeProviderMeta = findProviderMeta(aiStatus, selectedProvider);
   const editableChips = buildEditableDraftChips(draftFilters);
   const unusedDefs = DRAFT_FIELD_DEFS.filter(
     (def) => !String(draftFilters[def.key] || "").trim(),
@@ -331,7 +382,7 @@ export function AskPanel({
                   <span>AI-generated</span>
                 </span>
                 <span className="ts-ai-model-tag ts-mono">
-                  {aiStatus.model || "qwen3.5:4b"}
+                  {activeProviderMeta?.model || aiStatus.model || "qwen3.5:4b"}
                 </span>
               </div>
             </div>
@@ -345,6 +396,26 @@ export function AskPanel({
           >
             <X size={16} aria-hidden="true" />
           </button>
+        </div>
+
+        <div className="ts-ask-provider-bar">
+          <label className="ts-ask-provider-label" htmlFor="ask-provider-select">
+            Provider
+          </label>
+          <select
+            id="ask-provider-select"
+            className="ts-select ts-select-compact"
+            aria-label="AI provider"
+            value={activeProviderMeta?.id || selectedProvider}
+            onChange={(e) => setSelectedProvider(e.target.value)}
+            disabled={isBusy}
+          >
+            {availableProviders.map((prov) => (
+              <option key={prov.id} value={prov.id}>
+                {prov.label}
+              </option>
+            ))}
+          </select>
         </div>
 
         <div className="ts-ask-tabs" role="tablist" aria-label="AI Assistant modes">
@@ -383,8 +454,15 @@ export function AskPanel({
         <div className="ts-ask-body">
           {!aiStatus.configured && (
             <div className="ts-empty-box">
-              Local AI assistant is disabled in server configuration. ThreatScope continues
+              AI assistant is disabled in server configuration. ThreatScope continues
               to operate normally without it.
+            </div>
+          )}
+
+          {activeProviderMeta?.cloud && (
+            <div className="ts-ask-cloud-notice" role="note">
+              <Info size={14} aria-hidden="true" style={{ flexShrink: 0, marginTop: "2px" }} />
+              <span>{CLOUD_PROVIDER_DATA_NOTICE}</span>
             </div>
           )}
 
@@ -495,14 +573,48 @@ export function AskPanel({
                     <span className="ts-ai-badge">
                       <Bot size={11} aria-hidden="true" />
                       <span>
-                        {askResult.no_results
-                          ? "No matching pulses"
-                          : `AI-generated · ${askResult.model || aiStatus.model}`}
+                        {askResult.path === "mixed" || askResult.path === "no_results" || askResult.no_results
+                          ? formatAskPathBadge(askResult)
+                          : askResult.ai_generated
+                            ? `AI-generated · ${askResult.model || aiStatus.model}`
+                            : `ClickHouse · ${askResult.model || aiStatus.model}`}
                       </span>
                     </span>
+                    {askResult.path && askResult.path !== "mixed" && askResult.path !== "no_results" && !askResult.no_results && (
+                      <span className="ts-ask-path-tag">
+                        {formatAskPathBadge(askResult)}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className={`ts-btn ts-btn-compact ts-trace-toggle ${showTrace ? "is-active" : ""}`}
+                      aria-pressed={showTrace}
+                      aria-expanded={showTrace && Boolean(askResult.trace)}
+                      disabled={isBusy}
+                      onClick={handleToggleTrace}
+                    >
+                      <Terminal size={12} aria-hidden="true" />
+                      <span>{showTrace ? "Hide AI Trace" : "Show AI Trace"}</span>
+                    </button>
                   </div>
 
                   <p className="ts-ask-text">{askResult.answer}</p>
+
+                  {Array.isArray(askResult.analytics_items) && askResult.analytics_items.length > 0 && (
+                    <div className="ts-ask-block">
+                      <h3 className="ts-ask-block-title">Live ClickHouse Counts</h3>
+                      <div className="ts-ask-analytics-list">
+                        {askResult.analytics_items.map((item) => (
+                          <div key={item.name} className="ts-ask-analytics-row">
+                            <span className="ts-ask-analytics-name">{item.name}</span>
+                            <span className="ts-ask-analytics-count ts-mono">
+                              {Number(item.count || 0).toLocaleString()}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   {Array.isArray(askResult.sources) && askResult.sources.length > 0 && (
                     <div className="ts-ask-block">
@@ -550,6 +662,19 @@ export function AskPanel({
                         ))}
                       </ul>
                     </div>
+                  )}
+
+                  {showTrace && askLoading && !askResult.trace && (
+                    <p className="ts-trace-caption">Loading execution trace...</p>
+                  )}
+
+                  {showTrace && askResult.trace && (
+                    <AskTraceInspector
+                      trace={askResult.trace}
+                      sources={askResult.sources}
+                      citedSources={askResult.cited_sources}
+                      onSelectPulse={onSelectPulse}
+                    />
                   )}
                 </div>
               )}
@@ -785,7 +910,7 @@ export function AskPanel({
               {screen !== "pulse-detail" || !selectedPulseId ? (
                 <div className="ts-empty-box">
                   Open any pulse details view to summarize that pulse and generate suggested
-                  defensive checks with local Ollama.
+                  defensive checks with the selected AI provider.
                 </div>
               ) : (
                 <>

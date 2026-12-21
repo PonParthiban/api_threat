@@ -3,6 +3,7 @@ import {
   Activity,
   AlertCircle,
   ArrowLeft,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -38,22 +39,21 @@ import {
 } from "./api.js";
 import {
   buildActiveFilterChips,
+  buildPulseFilterPatch,
+  buildZeroResultsDescription,
   computeQuickDateRange,
   EMPTY_PULSE_FILTERS,
-  filterOptionsByQuery,
   formatResultCountLabel,
   hasActivePulseFilters,
   matchingQuickRangeDays,
+  MAX_SEARCHABLE_DROPDOWN_OPTIONS,
+  PULSE_SEARCH_DEBOUNCE_MS,
   QUICK_DAY_OPTIONS,
+  sliceFilteredOptions,
   summarizeBadges,
 } from "./pulseFilters.js";
 import { computeAnalyticsKPIs, formatWindowLabel } from "./analyticsHelpers.js";
-import {
-  formatSeverityLabel,
-  formatTimestamp,
-  severityBadgeClass,
-  tlpBadgeClass,
-} from "./pulseDetailHelpers.js";
+import { formatTimestamp, tlpBadgeClass } from "./pulseDetailHelpers.js";
 import { Sidebar } from "./components/Sidebar.jsx";
 import { Topbar } from "./components/Topbar.jsx";
 import { AskPanel } from "./components/AskPanel.jsx";
@@ -171,7 +171,11 @@ function SearchableFilterSelect({
     return () => document.removeEventListener("mousedown", handleOutsideClick);
   }, []);
 
-  const filtered = filterOptionsByQuery(options, query);
+  const {
+    items: filtered,
+    totalMatches,
+    hiddenCount,
+  } = sliceFilteredOptions(options, query, MAX_SEARCHABLE_DROPDOWN_OPTIONS);
   const displayValue = open ? query : value;
 
   function selectValue(nextVal) {
@@ -223,6 +227,9 @@ function SearchableFilterSelect({
             <X size={13} aria-hidden="true" />
           </button>
         )}
+        <span className="ts-searchable-chevron" aria-hidden="true">
+          <ChevronDown size={14} />
+        </span>
       </div>
 
       {open && (
@@ -235,36 +242,40 @@ function SearchableFilterSelect({
                   ? "ts-searchable-option ts-searchable-option-active"
                   : "ts-searchable-option"
               }
-              onMouseDown={(e) => {
-                e.preventDefault();
-                selectValue("");
-              }}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => selectValue("")}
             >
               <span>{allLabel}</span>
             </button>
           </li>
           {filtered.length === 0 ? (
-            <li className="ts-searchable-empty">No matching options</li>
+            <li className="ts-searchable-empty">No matching stored values</li>
           ) : (
-            filtered.map((opt) => (
-              <li key={opt.value}>
-                <button
-                  type="button"
-                  className={
-                    value.toLowerCase() === opt.value.toLowerCase()
-                      ? "ts-searchable-option ts-searchable-option-active"
-                      : "ts-searchable-option"
-                  }
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    selectValue(opt.value);
-                  }}
-                >
-                  <span>{opt.value}</span>
-                  <span className="ts-searchable-option-count ts-mono">{opt.count}</span>
-                </button>
-              </li>
-            ))
+            <>
+              {filtered.map((opt) => (
+                <li key={opt.value}>
+                  <button
+                    type="button"
+                    className={
+                      value.toLowerCase() === opt.value.toLowerCase()
+                        ? "ts-searchable-option ts-searchable-option-active"
+                        : "ts-searchable-option"
+                    }
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => selectValue(opt.value)}
+                  >
+                    <span>{opt.value}</span>
+                    <span className="ts-searchable-option-count ts-mono">{opt.count}</span>
+                  </button>
+                </li>
+              ))}
+              {hiddenCount > 0 && (
+                <li className="ts-searchable-hint">
+                  Showing {MAX_SEARCHABLE_DROPDOWN_OPTIONS} of {totalMatches.toLocaleString()} matches
+                  — type to narrow
+                </li>
+              )}
+            </>
           )}
         </ul>
       )}
@@ -334,6 +345,7 @@ function PulseListView({
   onSelectPulse,
 }) {
   const [searchDraft, setSearchDraft] = useState(filters.q || "");
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [state, setState] = useState({
     loading: true,
     error: "",
@@ -350,7 +362,6 @@ function PulseListView({
       malware_families: [],
       cves: [],
       attack_ids: [],
-      severities: [],
       authors: [],
     },
   });
@@ -408,19 +419,37 @@ function PulseListView({
       });
   }
 
+  const normalizedDraft = searchDraft.trim();
+  const normalizedCommittedQ = (filters.q || "").trim();
+  const isSearchPending = normalizedDraft !== normalizedCommittedQ;
+  const isUpdating = isSearchPending || state.loading;
+
   useEffect(() => {
     setSearchDraft(filters.q || "");
   }, [filters.q]);
 
   useEffect(() => {
-    if (searchDraft === (filters.q || "")) {
+    if (!isSearchPending) {
       return undefined;
     }
     const timer = setTimeout(() => {
-      onFilterChange("q", searchDraft);
-    }, 250);
+      onFilterChange("q", normalizedDraft);
+    }, PULSE_SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [searchDraft, filters.q, onFilterChange]);
+  }, [isSearchPending, normalizedDraft, onFilterChange]);
+
+  const applyFilterPatch = useCallback(
+    (patch) => {
+      onPatchFilters(
+        buildPulseFilterPatch({
+          patch,
+          currentQ: filters.q,
+          searchDraft,
+        }),
+      );
+    },
+    [onPatchFilters, filters.q, searchDraft],
+  );
 
   useEffect(() => {
     const controller = new AbortController();
@@ -460,24 +489,27 @@ function PulseListView({
       });
 
     return () => controller.abort();
-  }, [limit, offset, filters]);
+  }, [limit, offset, filters, reloadNonce]);
 
   const activeFilters = hasActivePulseFilters(filters);
   const activeChips = buildActiveFilterChips(filters);
   const activeQuickDays = matchingQuickRangeDays(filters);
+  const zeroResults = buildZeroResultsDescription(filters);
 
   function handleQuickRangeClick(days) {
     if (activeQuickDays === days) {
-      onPatchFilters({ modifiedFrom: "", modifiedTo: "" });
+      applyFilterPatch({ modifiedFrom: "", modifiedTo: "" });
       return;
     }
-    onPatchFilters(computeQuickDateRange(days));
+    applyFilterPatch(computeQuickDateRange(days));
   }
 
   function handleSearchSubmit(e) {
     e.preventDefault();
-    if (searchDraft !== (filters.q || "")) {
-      onFilterChange("q", searchDraft);
+    if (isSearchPending) {
+      onFilterChange("q", normalizedDraft);
+    } else {
+      setReloadNonce((n) => n + 1);
     }
   }
 
@@ -510,7 +542,11 @@ function PulseListView({
             )}
           </div>
 
-          <button type="submit" className="ts-btn ts-btn-primary ts-btn-compact">
+          <button
+            type="submit"
+            className="ts-btn ts-btn-compact"
+            title="Auto-searches 300ms after typing; click or press Enter to run immediately"
+          >
             <Search size={14} aria-hidden="true" />
             <span>Search</span>
           </button>
@@ -535,30 +571,13 @@ function PulseListView({
         </form>
 
         <div className="ts-filter-grid">
-          <label className="ts-filter-field" htmlFor="filter-severity">
-            <span>Severity</span>
-            <select
-              id="filter-severity"
-              className="ts-select"
-              value={filters.severity}
-              onChange={(e) => onFilterChange("severity", e.target.value)}
-            >
-              <option value="">All severities</option>
-              {(filterOpts.data.severities || []).map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {formatSeverityLabel(opt.value)} ({opt.count})
-                </option>
-              ))}
-            </select>
-          </label>
-
           <SearchableFilterSelect
             id="filter-malware"
             label="Malware"
             allLabel="All malware"
             value={filters.malware}
             options={filterOpts.data.malware_families || []}
-            onChange={(val) => onFilterChange("malware", val)}
+            onChange={(val) => applyFilterPatch({ malware: val })}
           />
 
           <SearchableFilterSelect
@@ -567,7 +586,7 @@ function PulseListView({
             allLabel="All CVEs"
             value={filters.cve}
             options={filterOpts.data.cves || []}
-            onChange={(val) => onFilterChange("cve", val)}
+            onChange={(val) => applyFilterPatch({ cve: val })}
           />
 
           <SearchableFilterSelect
@@ -576,7 +595,7 @@ function PulseListView({
             allLabel="All techniques"
             value={filters.attackId}
             options={filterOpts.data.attack_ids || []}
-            onChange={(val) => onFilterChange("attackId", val)}
+            onChange={(val) => applyFilterPatch({ attackId: val })}
           />
 
           <label className="ts-filter-field" htmlFor="filter-author">
@@ -585,7 +604,7 @@ function PulseListView({
               id="filter-author"
               className="ts-select"
               value={filters.author}
-              onChange={(e) => onFilterChange("author", e.target.value)}
+              onChange={(e) => applyFilterPatch({ author: e.target.value })}
             >
               <option value="">All authors</option>
               {(filterOpts.data.authors || []).map((opt) => (
@@ -602,7 +621,7 @@ function PulseListView({
             allLabel="All tags"
             value={filters.tag}
             options={filterOpts.data.tags}
-            onChange={(val) => onFilterChange("tag", val)}
+            onChange={(val) => applyFilterPatch({ tag: val })}
           />
 
           <SearchableFilterSelect
@@ -611,7 +630,7 @@ function PulseListView({
             allLabel="All countries"
             value={filters.country}
             options={filterOpts.data.countries}
-            onChange={(val) => onFilterChange("country", val)}
+            onChange={(val) => applyFilterPatch({ country: val })}
           />
 
           <SearchableFilterSelect
@@ -620,7 +639,7 @@ function PulseListView({
             allLabel="All industries"
             value={filters.industry}
             options={filterOpts.data.industries}
-            onChange={(val) => onFilterChange("industry", val)}
+            onChange={(val) => applyFilterPatch({ industry: val })}
           />
 
           <label className="ts-filter-field" htmlFor="filter-indicator-type">
@@ -629,7 +648,7 @@ function PulseListView({
               id="filter-indicator-type"
               className="ts-select"
               value={filters.indicatorType}
-              onChange={(e) => onFilterChange("indicatorType", e.target.value)}
+              onChange={(e) => applyFilterPatch({ indicatorType: e.target.value })}
             >
               <option value="">All types</option>
               {filterOpts.data.indicator_types.map((opt) => (
@@ -647,7 +666,7 @@ function PulseListView({
               type="date"
               className="ts-input ts-mono"
               value={filters.modifiedFrom}
-              onChange={(e) => onFilterChange("modifiedFrom", e.target.value)}
+              onChange={(e) => applyFilterPatch({ modifiedFrom: e.target.value })}
             />
           </label>
 
@@ -658,7 +677,7 @@ function PulseListView({
               type="date"
               className="ts-input ts-mono"
               value={filters.modifiedTo}
-              onChange={(e) => onFilterChange("modifiedTo", e.target.value)}
+              onChange={(e) => applyFilterPatch({ modifiedTo: e.target.value })}
             />
           </label>
 
@@ -666,7 +685,7 @@ function PulseListView({
             <button
               type="button"
               className="ts-btn"
-              disabled={!activeFilters}
+              disabled={!activeFilters && !normalizedDraft}
               onClick={() => {
                 setSearchDraft("");
                 onClearFilters();
@@ -684,12 +703,12 @@ function PulseListView({
         activeCountry={filters.country}
         loading={filterOpts.loading}
         onSelectCountry={(countryVal) =>
-          onFilterChange(
-            "country",
-            countryVal && filters.country.toLowerCase() === countryVal.toLowerCase()
-              ? ""
-              : countryVal,
-          )
+          applyFilterPatch({
+            country:
+              countryVal && filters.country.toLowerCase() === countryVal.toLowerCase()
+                ? ""
+                : countryVal,
+          })
         }
       />
 
@@ -700,70 +719,97 @@ function PulseListView({
           </p>
         )}
 
-        {!state.loading && !state.error && (
-          <div className="ts-results-summary">
-            <span className="ts-results-count">
-              {formatResultCountLabel({
-                total: state.data.total,
-                limit: state.data.limit,
-                offset: state.data.offset,
-                visibleCount: state.data.results.length,
-                hasActiveFilters: activeFilters,
-              })}
+        <div className="ts-results-summary">
+          <span
+            className={isUpdating ? "ts-results-count ts-results-count-loading" : "ts-results-count"}
+            role="status"
+            aria-live="polite"
+          >
+            {isUpdating && <span className="ts-spinner-dot" aria-hidden="true" />}
+            <span>
+              {state.error && !isUpdating
+                ? "Unable to load pulses"
+                : formatResultCountLabel({
+                    total: state.data.total,
+                    limit: state.data.limit,
+                    offset: state.data.offset,
+                    visibleCount: state.data.results.length,
+                    hasActiveFilters: isUpdating ? activeFilters || Boolean(normalizedDraft) : activeFilters,
+                    loading: isUpdating,
+                  })}
             </span>
+          </span>
 
-            {activeChips.length > 0 && (
-              <div className="ts-active-chips" aria-label="Active filters">
-                {activeChips.map((chip) => (
-                  <span className="ts-filter-chip" key={chip.key}>
-                    <span>
-                      {chip.label}: {chip.value}
-                    </span>
-                    <button
-                      type="button"
-                      className="ts-chip-remove-btn"
-                      aria-label={`Remove ${chip.label} filter`}
-                      onClick={() => {
-                        if (chip.key === "q") setSearchDraft("");
-                        onFilterChange(chip.key, "");
-                      }}
-                    >
-                      <X size={12} aria-hidden="true" />
-                    </button>
+          {activeChips.length > 0 && (
+            <div className="ts-active-chips" aria-label="Active filters">
+              {activeChips.map((chip) => (
+                <span className="ts-filter-chip" key={chip.key}>
+                  <span>
+                    {chip.label}: {chip.value}
                   </span>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
+                  <button
+                    type="button"
+                    className="ts-chip-remove-btn"
+                    aria-label={`Remove ${chip.label} filter`}
+                    onClick={() => {
+                      if (chip.key === "q") {
+                        setSearchDraft("");
+                        onFilterChange("q", "");
+                      } else {
+                        applyFilterPatch({ [chip.key]: "" });
+                      }
+                    }}
+                  >
+                    <X size={12} aria-hidden="true" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
 
-        {state.loading && <TableSkeleton rows={6} cols={6} />}
-        {!state.loading && state.error && (
+        {isUpdating && <TableSkeleton rows={6} cols={5} />}
+        {!isUpdating && state.error && (
           <div className="ts-error-box">
             <AlertCircle size={16} aria-hidden="true" />
             <span>{state.error}</span>
           </div>
         )}
-        {!state.loading && !state.error && state.data.results.length === 0 && (
-          <div className="ts-empty-box">
-            {activeFilters
-              ? "No pulses matched the active filters."
-              : "No pulses stored yet."}
+        {!isUpdating && !state.error && state.data.results.length === 0 && (
+          <div className="ts-empty-results" role="status">
+            <p className="ts-empty-results-title">{zeroResults.title}</p>
+            <p className="ts-empty-results-detail">{zeroResults.detail}</p>
+            {zeroResults.chips.length > 0 && (
+              <>
+                <div className="ts-empty-results-filters" aria-label="Active filters returning zero results">
+                  {zeroResults.chips.map((chip) => (
+                    <span className="ts-empty-filter-pill ts-mono" key={chip.key}>
+                      {chip.label}: {chip.value}
+                    </span>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className="ts-btn ts-btn-compact"
+                  onClick={() => {
+                    setSearchDraft("");
+                    onClearFilters();
+                  }}
+                >
+                  <RotateCcw size={13} aria-hidden="true" />
+                  <span>Clear all filters</span>
+                </button>
+              </>
+            )}
           </div>
         )}
-        {!state.loading && !state.error && state.data.results.length > 0 && (
+        {!isUpdating && !state.error && state.data.results.length > 0 && (
           <>
             <div className="ts-table-wrap">
               <table className="ts-table">
                 <thead>
                   <tr>
                     <th scope="col">Pulse &amp; Attribution</th>
-                    <th
-                      scope="col"
-                      title="Heuristic threat assessment based on pulse intelligence signals (not an official CVSS score; excludes TLP)"
-                    >
-                      Severity
-                    </th>
                     <th scope="col">Author</th>
                     <th scope="col">TLP</th>
                     <th scope="col">Active Indicators</th>
@@ -805,18 +851,6 @@ function PulseListView({
                               </button>
                             </div>
                           </td>
-                          <td>
-                            <span
-                              className={severityBadgeClass(pulse.severity)}
-                              title={
-                                Array.isArray(pulse.severity_reasons) && pulse.severity_reasons.length > 0
-                                  ? `Heuristic threat assessment (not an official CVSS score): ${pulse.severity_reasons.join(" · ")}`
-                                  : "Heuristic threat assessment (not an official CVSS score): Insufficient evidence"
-                              }
-                            >
-                              {formatSeverityLabel(pulse.severity)}
-                            </span>
-                          </td>
                           <td>{pulse.author_name || "—"}</td>
                           <td>
                             <span className={tlpBadgeClass(pulse.tlp)}>
@@ -829,7 +863,7 @@ function PulseListView({
 
                         {isRelatedOpen && (
                           <tr className="ts-related-row">
-                            <td colSpan={6}>
+                            <td colSpan={5}>
                               <div className="ts-related-drawer" role="region" aria-label="Related pulses">
                                 {relatedState.loading && (
                                   <div className="ts-related-status">Detecting related pulses...</div>
@@ -862,8 +896,8 @@ function PulseListView({
                                               {rel.pulse.name || rel.pulse.id}
                                             </button>
                                             <div className="ts-related-item-meta">
-                                              <span className={severityBadgeClass(rel.pulse.severity)}>
-                                                {formatSeverityLabel(rel.pulse.severity)}
+                                              <span className={tlpBadgeClass(rel.pulse.tlp)}>
+                                                {rel.pulse.tlp || "none"}
                                               </span>
                                               <span className="ts-mono ts-related-score">
                                                 Overlap score: {rel.score}
@@ -1106,13 +1140,7 @@ function PulseDetailView({
             <div className="ts-inv-title-row">
               <h2 className="ts-inv-title">{pulse.name || pulse.id}</h2>
               <div className="ts-inv-header-badges">
-                <span
-                  className={severityBadgeClass(pulse.severity)}
-                  title={`Heuristic threat assessment (not an official CVSS score): ${(pulse.severity_reasons || []).join(" · ")}`}
-                >
-                  Severity: {formatSeverityLabel(pulse.severity)} ({pulse.severity_score || 0})
-                </span>
-                <span className={tlpBadgeClass(pulse.tlp)} title="TLP information-sharing restriction (separate from threat severity)">
+                <span className={tlpBadgeClass(pulse.tlp)} title="TLP information-sharing restriction">
                   TLP: {pulse.tlp || "none"}
                 </span>
               </div>

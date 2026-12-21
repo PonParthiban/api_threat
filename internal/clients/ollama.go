@@ -28,9 +28,37 @@ var (
 	ErrOllamaBadResponse = errors.New("ollama returned invalid response")
 )
 
-// OllamaClient executes structured JSON chat completions against a local Ollama server.
+// ChatTokenUsage captures provider-reported token counts when available.
+type ChatTokenUsage struct {
+	PromptTokens     int  `json:"prompt_tokens"`
+	CompletionTokens int  `json:"completion_tokens"`
+	TotalTokens      int  `json:"total_tokens"`
+	Available        bool `json:"available"`
+}
+
+// ChatStructuredResult holds raw structured completion content, separated timings, retries, and optional token counts.
+type ChatStructuredResult struct {
+	Content       string
+	Usage         ChatTokenUsage
+	DurationMs    int64
+	APIDurationMs int64
+	RetryCount    int
+	RetryWaitMs   int64
+}
+
+// OllamaClient executes structured JSON chat completions against an LLM provider.
 type OllamaClient interface {
 	ChatStructured(ctx context.Context, systemPrompt, userPrompt string, schema json.RawMessage) (string, error)
+}
+
+// StructuredChatTracer is optionally implemented by LLM clients to expose token usage and duration.
+type StructuredChatTracer interface {
+	ChatStructuredWithMeta(ctx context.Context, systemPrompt, userPrompt string, schema json.RawMessage) (ChatStructuredResult, error)
+}
+
+// StructuredChatBudgetTracer allows callers to specify a tighter per-operation output token cap.
+type StructuredChatBudgetTracer interface {
+	ChatStructuredWithBudget(ctx context.Context, systemPrompt, userPrompt string, schema json.RawMessage, maxTokens int) (ChatStructuredResult, error)
 }
 
 // OllamaMessage represents one message in an Ollama /api/chat payload.
@@ -57,10 +85,12 @@ type OllamaChatRequest struct {
 }
 
 type ollamaChatResponse struct {
-	Model   string        `json:"model"`
-	Message OllamaMessage `json:"message"`
-	Done    bool          `json:"done"`
-	Error   string        `json:"error,omitempty"`
+	Model           string        `json:"model"`
+	Message         OllamaMessage `json:"message"`
+	Done            bool          `json:"done"`
+	Error           string        `json:"error,omitempty"`
+	PromptEvalCount *int          `json:"prompt_eval_count,omitempty"`
+	EvalCount       *int          `json:"eval_count,omitempty"`
 }
 
 // HTTPOllamaClient implements OllamaClient over net/http.
@@ -111,8 +141,18 @@ func NewHTTPOllamaClient(baseURL, model string, timeout time.Duration, keepAlive
 
 // ChatStructured sends a non-streaming /api/chat request with think=false and returns raw JSON message content.
 func (c *HTTPOllamaClient) ChatStructured(ctx context.Context, systemPrompt, userPrompt string, schema json.RawMessage) (string, error) {
+	res, err := c.ChatStructuredWithMeta(ctx, systemPrompt, userPrompt, schema)
+	if err != nil {
+		return "", err
+	}
+	return res.Content, nil
+}
+
+// ChatStructuredWithMeta sends a non-streaming /api/chat request and returns content alongside duration and token usage.
+func (c *HTTPOllamaClient) ChatStructuredWithMeta(ctx context.Context, systemPrompt, userPrompt string, schema json.RawMessage) (ChatStructuredResult, error) {
+	started := time.Now()
 	if c == nil || c.httpClient == nil {
-		return "", fmt.Errorf("%w: client not initialized", ErrOllamaUnavailable)
+		return ChatStructuredResult{DurationMs: time.Since(started).Milliseconds()}, fmt.Errorf("%w: client not initialized", ErrOllamaUnavailable)
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -139,41 +179,43 @@ func (c *HTTPOllamaClient) ChatStructured(ctx context.Context, systemPrompt, use
 
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return "", fmt.Errorf("marshal ollama request: %w", err)
+		return ChatStructuredResult{}, fmt.Errorf("marshal ollama request: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+"/api/chat", bytes.NewReader(bodyBytes))
 	if err != nil {
-		return "", fmt.Errorf("create ollama request: %w", err)
+		return ChatStructuredResult{}, fmt.Errorf("create ollama request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
+	apiStarted := time.Now()
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-			return "", context.Canceled
+			return ChatStructuredResult{}, context.Canceled
 		}
 		var netErr net.Error
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
-			return "", fmt.Errorf("%w: %v", ErrOllamaTimeout, err)
+			return ChatStructuredResult{}, fmt.Errorf("%w: %v", ErrOllamaTimeout, err)
 		}
-		return "", fmt.Errorf("%w: %v", ErrOllamaUnavailable, err)
+		return ChatStructuredResult{}, fmt.Errorf("%w: %v", ErrOllamaUnavailable, err)
 	}
 	defer resp.Body.Close()
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxOllamaResponseBytes+1))
+	apiDurationMs := time.Since(apiStarted).Milliseconds()
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-			return "", context.Canceled
+			return ChatStructuredResult{}, context.Canceled
 		}
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-			return "", fmt.Errorf("%w: %v", ErrOllamaTimeout, err)
+			return ChatStructuredResult{}, fmt.Errorf("%w: %v", ErrOllamaTimeout, err)
 		}
-		return "", fmt.Errorf("%w: read response: %v", ErrOllamaUnavailable, err)
+		return ChatStructuredResult{}, fmt.Errorf("%w: read response: %v", ErrOllamaUnavailable, err)
 	}
 	if len(respBody) > maxOllamaResponseBytes {
-		return "", fmt.Errorf("%w: response exceeded %d bytes", ErrOllamaBadResponse, maxOllamaResponseBytes)
+		return ChatStructuredResult{}, fmt.Errorf("%w: response exceeded %d bytes", ErrOllamaBadResponse, maxOllamaResponseBytes)
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -183,22 +225,40 @@ func (c *HTTPOllamaClient) ChatStructured(ctx context.Context, systemPrompt, use
 			msg = strings.TrimSpace(errEnv.Error)
 		}
 		if resp.StatusCode == http.StatusNotFound || resp.StatusCode >= 500 || resp.StatusCode == http.StatusServiceUnavailable {
-			return "", fmt.Errorf("%w: status %d: %s", ErrOllamaUnavailable, resp.StatusCode, msg)
+			return ChatStructuredResult{}, fmt.Errorf("%w: status %d: %s", ErrOllamaUnavailable, resp.StatusCode, msg)
 		}
-		return "", fmt.Errorf("%w: status %d: %s", ErrOllamaBadResponse, resp.StatusCode, msg)
+		return ChatStructuredResult{}, fmt.Errorf("%w: status %d: %s", ErrOllamaBadResponse, resp.StatusCode, msg)
 	}
 
 	var parsed ollamaChatResponse
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
-		return "", fmt.Errorf("%w: decode response JSON: %v", ErrOllamaBadResponse, err)
+		return ChatStructuredResult{}, fmt.Errorf("%w: decode response JSON: %v", ErrOllamaBadResponse, err)
 	}
 	if strings.TrimSpace(parsed.Error) != "" {
-		return "", fmt.Errorf("%w: %s", ErrOllamaUnavailable, strings.TrimSpace(parsed.Error))
+		return ChatStructuredResult{}, fmt.Errorf("%w: %s", ErrOllamaUnavailable, strings.TrimSpace(parsed.Error))
 	}
 
 	content := strings.TrimSpace(parsed.Message.Content)
 	if content == "" {
-		return "", fmt.Errorf("%w: empty message content", ErrOllamaBadResponse)
+		return ChatStructuredResult{}, fmt.Errorf("%w: empty message content", ErrOllamaBadResponse)
 	}
-	return content, nil
+
+	var usage ChatTokenUsage
+	if parsed.PromptEvalCount != nil || parsed.EvalCount != nil {
+		if parsed.PromptEvalCount != nil {
+			usage.PromptTokens = *parsed.PromptEvalCount
+		}
+		if parsed.EvalCount != nil {
+			usage.CompletionTokens = *parsed.EvalCount
+		}
+		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+		usage.Available = true
+	}
+
+	return ChatStructuredResult{
+		Content:       content,
+		Usage:         usage,
+		DurationMs:    time.Since(started).Milliseconds(),
+		APIDurationMs: apiDurationMs,
+	}, nil
 }

@@ -18,9 +18,6 @@ type PulseRecord struct {
 	MalwareFamilies   []string   `json:"malware_families"`
 	AttackIDs         []string   `json:"attack_ids"`
 	Adversary         string     `json:"adversary"`
-	Severity          string                  `json:"severity"`         // Heuristic threat level (not an official CVSS score; excludes TLP)
-	SeverityScore     int                     `json:"severity_score"`   // Heuristic signal points (not an official CVSS score)
-	SeverityReasons   []string                `json:"severity_reasons"`
 	AttackDetails     []AttackTechniqueDetail `json:"attack_details,omitempty"`
 }
 
@@ -34,7 +31,6 @@ type PulseFilterParams struct {
 	Malware       string
 	CVE           string
 	AttackID      string
-	Severity      string
 	Author        string
 	ModifiedFrom  *time.Time
 	ModifiedTo    *time.Time
@@ -55,7 +51,6 @@ type PulseFilterOptions struct {
 	MalwareFamilies []FilterOption `json:"malware_families"`
 	CVEs            []FilterOption `json:"cves"`
 	AttackIDs       []FilterOption `json:"attack_ids"`
-	Severities      []FilterOption `json:"severities"`
 	Authors         []FilterOption `json:"authors"`
 }
 

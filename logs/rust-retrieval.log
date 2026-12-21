@@ -1,0 +1,5 @@
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running `retrieval/target/release/threatscope-retrieval`
+retrieval index [startup]: pulses=7000 indicators=387495 build_ms=501 est_index_mb=45.26 rss_mb=138.76
+ThreatScope Rust retrieval listening on http://127.0.0.1:8090 (refresh interval: 1800s)
+ThreatScope Rust retrieval stopped cleanly.

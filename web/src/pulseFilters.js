@@ -7,13 +7,14 @@ export const EMPTY_PULSE_FILTERS = {
   malware: "",
   cve: "",
   attackId: "",
-  severity: "",
   author: "",
   modifiedFrom: "",
   modifiedTo: "",
 };
 
 export const QUICK_DAY_OPTIONS = [7, 30, 90];
+export const PULSE_SEARCH_DEBOUNCE_MS = 300;
+export const MAX_SEARCHABLE_DROPDOWN_OPTIONS = 100;
 
 export function hasActivePulseFilters(filters) {
   if (!filters) return false;
@@ -26,7 +27,6 @@ export function hasActivePulseFilters(filters) {
       filters.malware ||
       filters.cve ||
       filters.attackId ||
-      filters.severity ||
       filters.author ||
       filters.modifiedFrom ||
       filters.modifiedTo,
@@ -38,6 +38,19 @@ export function filterOptionsByQuery(options, query) {
   const q = String(query || "").trim().toLowerCase();
   if (!q) return list;
   return list.filter((opt) => String(opt.value || "").toLowerCase().includes(q));
+}
+
+export function sliceFilteredOptions(options, query, maxItems = MAX_SEARCHABLE_DROPDOWN_OPTIONS) {
+  const matched = filterOptionsByQuery(options, query);
+  const cap = Number(maxItems) > 0 ? Number(maxItems) : MAX_SEARCHABLE_DROPDOWN_OPTIONS;
+  if (matched.length <= cap) {
+    return { items: matched, totalMatches: matched.length, hiddenCount: 0 };
+  }
+  return {
+    items: matched.slice(0, cap),
+    totalMatches: matched.length,
+    hiddenCount: matched.length - cap,
+  };
 }
 
 function toUTCDateString(d) {
@@ -75,7 +88,6 @@ export function matchingQuickRangeDays(filters, now = new Date()) {
 
 const CHIP_DEFS = [
   { key: "q", label: "Search" },
-  { key: "severity", label: "Severity" },
   { key: "malware", label: "Malware" },
   { key: "cve", label: "CVE" },
   { key: "attackId", label: "ATT&CK" },
@@ -104,19 +116,62 @@ export function buildActiveFilterChips(filters) {
   return chips;
 }
 
-export function formatResultCountLabel({ total, limit, offset, visibleCount, hasActiveFilters }) {
-  const safeTotal = Number(total) || 0;
+export function formatResultCountLabel({
+  total,
+  limit,
+  offset,
+  visibleCount,
+  hasActiveFilters,
+  loading = false,
+}) {
+  if (loading) {
+    return hasActiveFilters ? "Filtering matching pulses\u2026" : "Loading pulses\u2026";
+  }
+  const safeTotal = Math.max(0, Number(total) || 0);
   const noun = hasActiveFilters ? "matching pulse" : "pulse";
   const plural = safeTotal === 1 ? noun : `${noun}s`;
   if (safeTotal === 0) {
-    return `0 ${plural}`;
+    return `Showing 0\u20130 of 0 ${plural}`;
   }
-  const start = (Number(offset) || 0) + 1;
-  const end = (Number(offset) || 0) + (Number(visibleCount) || Math.min(Number(limit) || safeTotal, safeTotal - (Number(offset) || 0)));
-  if (start === 1 && end >= safeTotal) {
-    return `${safeTotal} ${plural}`;
+  const safeOffset = Math.max(0, Number(offset) || 0);
+  const start = Math.min(safeOffset + 1, safeTotal);
+  const sliceLen =
+    Number(visibleCount) > 0
+      ? Number(visibleCount)
+      : Math.min(Math.max(1, Number(limit) || safeTotal), safeTotal - start + 1);
+  const end = Math.min(safeTotal, start + sliceLen - 1);
+  return `Showing ${start}\u2013${end} of ${safeTotal} ${plural}`;
+}
+
+export function buildPulseFilterPatch({ patch = {}, currentQ = "", searchDraft = "" }) {
+  const nextPatch = { ...patch };
+  if (!Object.prototype.hasOwnProperty.call(nextPatch, "q")) {
+    const trimmedDraft = String(searchDraft || "").trim();
+    const trimmedCurrent = String(currentQ || "").trim();
+    if (trimmedDraft !== trimmedCurrent) {
+      nextPatch.q = trimmedDraft;
+    }
   }
-  return `Showing ${start}\u2013${Math.min(end, safeTotal)} of ${safeTotal} ${plural}`;
+  return nextPatch;
+}
+
+export function buildZeroResultsDescription(filters) {
+  const chips = buildActiveFilterChips(filters);
+  if (chips.length === 0) {
+    return {
+      title: "No pulses stored yet",
+      detail: "Run the collector to ingest pulses into PostgreSQL.",
+      chips: [],
+    };
+  }
+  return {
+    title: "No matching pulses found",
+    detail:
+      chips.length === 1
+        ? "No stored pulses matched this active filter:"
+        : `No stored pulses matched all ${chips.length} active filters combined (AND):`,
+    chips,
+  };
 }
 
 export function summarizeBadges(items, maxVisible = 3) {

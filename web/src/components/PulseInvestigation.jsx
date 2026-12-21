@@ -7,16 +7,13 @@ import {
   Info,
   Layers,
   Search,
-  ShieldAlert,
   X,
 } from "lucide-react";
 import {
   buildIndicatorRelevanceReasons,
-  formatSeverityLabel,
   formatTimelinePrecisionLabel,
   formatTimestamp,
   formatTimestampSourceLabel,
-  severityBadgeClass,
   tlpBadgeClass,
 } from "../pulseDetailHelpers.js";
 import { TableSkeleton } from "./Skeletons.jsx";
@@ -42,11 +39,6 @@ function MetadataBadgeList({ label, items, mono = false }) {
 }
 
 export function InvestigationOverviewTab({ pulse }) {
-  const reasons =
-    Array.isArray(pulse.severity_reasons) && pulse.severity_reasons.length > 0
-      ? pulse.severity_reasons
-      : ["Insufficient threat evidence on pulse record"];
-
   return (
     <div className="ts-inv-overview-stack">
       <section className="ts-card" aria-label="Pulse summary and description">
@@ -94,58 +86,29 @@ export function InvestigationOverviewTab({ pulse }) {
         </div>
       </section>
 
-      <div className="ts-inv-split-grid">
-        <section className="ts-card" aria-label="Threat severity classification">
-          <div className="ts-card-header">
-            <div>
-              <h2 className="ts-card-title">Threat Severity Classification</h2>
-              <p className="ts-card-subtitle">
-                Heuristic threat assessment (not an official CVSS score; excludes TLP)
-              </p>
-            </div>
-            <ShieldAlert size={16} className="ts-kpi-icon" aria-hidden="true" />
+      <section className="ts-card" aria-label="Sharing restriction and threat attribution">
+        <div className="ts-card-header">
+          <div>
+            <h2 className="ts-card-title">TLP Marking &amp; Threat Attribution</h2>
+            <p className="ts-card-subtitle">
+              Traffic Light Protocol sharing boundaries and collected pulse metadata
+            </p>
           </div>
+        </div>
 
-          <div className="ts-inv-sev-summary">
-            <span className={severityBadgeClass(pulse.severity)}>
-              {formatSeverityLabel(pulse.severity)}
-            </span>
-            <span className="ts-stat-pill ts-mono">
-              Heuristic Score: {Number(pulse.severity_score || 0)} pts
-            </span>
-          </div>
+        <div className="ts-inv-tlp-row">
+          <span className="ts-meta-label">Traffic Light Protocol (Sharing)</span>
+          <span className={tlpBadgeClass(pulse.tlp)}>{pulse.tlp || "none"}</span>
+        </div>
 
-          <ul className="ts-inv-reason-list">
-            {reasons.map((reason) => (
-              <li key={reason}>{reason}</li>
-            ))}
-          </ul>
-        </section>
-
-        <section className="ts-card" aria-label="Sharing restriction and threat attribution">
-          <div className="ts-card-header">
-            <div>
-              <h2 className="ts-card-title">TLP Marking &amp; Threat Attribution</h2>
-              <p className="ts-card-subtitle">
-                TLP indicates sharing boundaries separately from severity
-              </p>
-            </div>
-          </div>
-
-          <div className="ts-inv-tlp-row">
-            <span className="ts-meta-label">Traffic Light Protocol (Sharing)</span>
-            <span className={tlpBadgeClass(pulse.tlp)}>{pulse.tlp || "none"}</span>
-          </div>
-
-          <div className="ts-detail-meta-sections">
-            <MetadataBadgeList label="Malware Families" items={pulse.malware_families} />
-            <MetadataBadgeList label="Targeted Countries" items={pulse.targeted_countries} />
-            <MetadataBadgeList label="Industries" items={pulse.industries} />
-            <MetadataBadgeList label="Tags" items={pulse.tags} />
-            <MetadataBadgeList label="MITRE ATT&CK IDs" items={pulse.attack_ids} mono />
-          </div>
-        </section>
-      </div>
+        <div className="ts-detail-meta-sections">
+          <MetadataBadgeList label="Malware Families" items={pulse.malware_families} />
+          <MetadataBadgeList label="Targeted Countries" items={pulse.targeted_countries} />
+          <MetadataBadgeList label="Industries" items={pulse.industries} />
+          <MetadataBadgeList label="Tags" items={pulse.tags} />
+          <MetadataBadgeList label="MITRE ATT&CK IDs" items={pulse.attack_ids} mono />
+        </div>
+      </section>
     </div>
   );
 }
@@ -366,9 +329,6 @@ export function IndicatorsInvestigationTab({
                               )}
                             </div>
                             <div className="ts-related-item-meta">
-                              <span className={severityBadgeClass(match.pulse.severity)}>
-                                {formatSeverityLabel(match.pulse.severity)}
-                              </span>
                               <span className={tlpBadgeClass(match.pulse.tlp)}>
                                 {match.pulse.tlp || "none"}
                               </span>
@@ -451,7 +411,7 @@ export function MitreAttackTab({ pulse }) {
                     <span className="ts-tactic-tech-badge">{item.tactic || "Other / Unmapped"}</span>
                   </td>
                   <td>
-                    <span className={item.mapped ? "ts-sev ts-sev-low" : "ts-sev ts-sev-unknown"}>
+                    <span className={item.mapped ? "ts-badge" : "ts-badge ts-badge-muted"}>
                       {item.mapped ? "Mapped" : "Unmapped"}
                     </span>
                   </td>
@@ -521,9 +481,6 @@ export function RelatedPulsesTab({ relatedState, onSelectPulse }) {
                   {match.pulse.name || match.pulse.id}
                 </button>
                 <div className="ts-related-item-meta">
-                  <span className={severityBadgeClass(match.pulse.severity)}>
-                    {formatSeverityLabel(match.pulse.severity)}
-                  </span>
                   <span className={tlpBadgeClass(match.pulse.tlp)}>{match.pulse.tlp || "none"}</span>
                   <span className="ts-stat-pill ts-mono">Score {match.score}</span>
                 </div>

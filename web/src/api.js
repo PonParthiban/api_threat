@@ -54,7 +54,6 @@ export function fetchPulses({ limit = 20, offset = 0, filters = {}, signal }) {
   if (filters.malware) params.set("malware", filters.malware);
   if (filters.cve) params.set("cve", filters.cve);
   if (filters.attackId) params.set("attack_id", filters.attackId);
-  if (filters.severity) params.set("severity", filters.severity);
   if (filters.author) params.set("author", filters.author);
   if (filters.modifiedFrom) params.set("modified_from", filters.modifiedFrom);
   if (filters.modifiedTo) params.set("modified_to", filters.modifiedTo);
@@ -207,31 +206,36 @@ export function fetchAIStatus(signal) {
   return requestJSON("/api/v1/ai/status", signal);
 }
 
-export function aiSearchFilters({ question, signal }) {
-  return postJSON("/api/v1/ai/search-filters", { question }, signal);
+export function aiSearchFilters({ question, provider = "", signal }) {
+  const payload = { question };
+  if (provider) payload.provider = provider;
+  return postJSON("/api/v1/ai/search-filters", payload, signal);
 }
 
-export function aiExplainPulse({ pulseId, signal }) {
-  return postJSON("/api/v1/ai/explain-pulse", { pulse_id: pulseId }, signal);
+export function aiExplainPulse({ pulseId, provider = "", signal }) {
+  const payload = { pulse_id: pulseId };
+  if (provider) payload.provider = provider;
+  return postJSON("/api/v1/ai/explain-pulse", payload, signal);
 }
 
 export function aiAskQuestion({
   question,
+  provider = "",
   country = "",
   industry = "",
   modifiedFrom = "",
   modifiedTo = "",
+  includeTrace = false,
   signal,
 }) {
-  return postJSON(
-    "/api/v1/ai/ask",
-    {
-      question,
-      country,
-      industry,
-      modified_from: modifiedFrom,
-      modified_to: modifiedTo,
-    },
-    signal,
-  );
+  const payload = {
+    question,
+    country,
+    industry,
+    modified_from: modifiedFrom,
+    modified_to: modifiedTo,
+  };
+  if (provider) payload.provider = provider;
+  if (includeTrace) payload.include_trace = true;
+  return postJSON("/api/v1/ai/ask", payload, signal);
 }

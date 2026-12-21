@@ -85,9 +85,6 @@ func (s *PulseQueryService) ListPulses(ctx context.Context, filters models.Pulse
 	if filters.ModifiedFrom != nil && filters.ModifiedTo != nil && filters.ModifiedFrom.After(*filters.ModifiedTo) {
 		return models.PaginatedPulses{}, fmt.Errorf("%w: modified_from must be <= modified_to", ErrInvalidInput)
 	}
-	if strings.TrimSpace(filters.Severity) != "" && !models.IsValidSeverity(filters.Severity) {
-		return models.PaginatedPulses{}, fmt.Errorf("%w: severity must be one of critical, high, medium, low, unknown", ErrInvalidInput)
-	}
 
 	qCtx, cancel := s.withQueryTimeout(ctx)
 	defer cancel()
@@ -141,9 +138,6 @@ func (s *PulseQueryService) GetPulseFilterOptions(ctx context.Context) (models.P
 	}
 	if opts.AttackIDs == nil {
 		opts.AttackIDs = make([]models.FilterOption, 0)
-	}
-	if opts.Severities == nil {
-		opts.Severities = make([]models.FilterOption, 0)
 	}
 	if opts.Authors == nil {
 		opts.Authors = make([]models.FilterOption, 0)

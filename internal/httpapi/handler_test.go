@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -313,8 +314,8 @@ func TestHandler_WithUI_ServesStaticAssetsAndCSP(t *testing.T) {
 		t.Fatalf("GET /: expected 200, got %d (%s)", recRoot.Code, recRoot.Body.String())
 	}
 	csp := recRoot.Header().Get("Content-Security-Policy")
-	if !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "script-src 'self'") {
-		t.Fatalf("missing strict same-origin CSP header: %q", csp)
+	if !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "script-src 'self'") || !strings.Contains(csp, "font-src 'self' data:") {
+		t.Fatalf("missing strict same-origin CSP header (with font-src 'self' data:): %q", csp)
 	}
 	if recRoot.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("expected X-Content-Type-Options=nosniff")
@@ -896,6 +897,236 @@ func TestHandler_AIAskEndpointGuardsAndRetrievalDegradation(t *testing.T) {
 	}
 }
 
+func TestHandler_MultiProviderNVIDIAAndMoonshotEndToEnd(t *testing.T) {
+	const nvidiaKey = "nvapi_handler_secret_never_expose"
+	pgSvc := &fakeQueryService{
+		getPulseFn: func(_ context.Context, id string) (models.PulseRecord, error) {
+			return models.PulseRecord{
+				ID:          id,
+				Name:        "NemesIIS",
+				Description: "Observed ransomware and IIS C2 activity.",
+				TLP:         "white",
+			}, nil
+		},
+		listIndicatorsFn: func(_ context.Context, pulseID string, limit, offset int) (models.PaginatedIndicators, error) {
+			return models.PaginatedIndicators{PulseID: pulseID, Total: 0, Results: []models.IndicatorRecord{}}, nil
+		},
+	}
+
+	fakeOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"qwen3.5:4b","done":true,"message":{"role":"assistant","content":"{\"summary\":\"Local summary\",\"key_themes\":[],\"suggested_checks\":[],\"caveats\":[]}"}}`))
+	}))
+	defer fakeOllama.Close()
+
+	fakeNVIDIA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" || r.Header.Get("Authorization") != "Bearer "+nvidiaKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msgs, _ := body["messages"].([]any)
+		var content string
+		if len(msgs) > 1 && strings.Contains(fmt.Sprint(msgs[1]), `"question"`) {
+			content = `{"answer":"NVIDIA matched [1] and rejected [8].","cited_sources":[1,8],"caveats":[]}`
+		} else {
+			content = `{"summary":"NVIDIA pulse summary.","key_themes":["Ransomware"],"suggested_checks":["Block IOC"],"caveats":[]}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(fmt.Sprintf(`{"id":"chatcmpl-nvidia","choices":[{"message":{"role":"assistant","content":%q}}]}`, content)))
+	}))
+	defer fakeNVIDIA.Close()
+
+	fakeRetrieval := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"total_candidates":1,"results":[{"pulse_id":"p1","name":"NemesIIS","modified":"2026-12-16T00:00:00Z","snippet":"IIS RCE details","matched_on":["bm25"],"tags":["iis"],"targeted_countries":[],"industries":[],"score":4.2}]}`))
+	}))
+	defer fakeRetrieval.Close()
+
+	ollamaClient, _ := clients.NewHTTPOllamaClient(fakeOllama.URL, "qwen3.5:4b", 30*time.Second, "10m", 4096)
+	nvidiaClient, err := clients.NewHTTPOpenAICompatClient(clients.OpenAICompatConfig{
+		Provider: "nvidia",
+		BaseURL:  fakeNVIDIA.URL,
+		APIKey:   nvidiaKey,
+		Model:    "moonshotai/kimi-k2-instruct",
+		Timeout:  30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPOpenAICompatClient: %v", err)
+	}
+	retClient, _ := clients.NewHTTPRetrievalClient(fakeRetrieval.URL, 5*time.Second)
+
+	aiSvc := services.NewMultiProviderAIService(
+		pgSvc,
+		retClient,
+		[]services.AIProviderRegistration{
+			{ID: services.AIProviderOllama, Label: services.AIProviderLabelOllama, Model: "qwen3.5:4b", Cloud: false, Client: ollamaClient},
+			{ID: services.AIProviderNVIDIA, Label: services.AIProviderLabelNVIDIA, Model: "moonshotai/kimi-k2-instruct", Cloud: true, Client: nvidiaClient},
+		},
+		30*time.Second,
+		"10m",
+		4096,
+	)
+	router := NewRouterWithAnalyticsAndAI(pgSvc, nil, aiSvc, 30*time.Second, []string{"127.0.0.1:8080"}, nil, false)
+
+	// /api/v1/ai/status exposes ollama + nvidia (with label), hides unconfigured moonshot, never leaks nvidiaKey.
+	stRec := httptest.NewRecorder()
+	router.ServeHTTP(stRec, httptest.NewRequest(http.MethodGet, "/api/v1/ai/status", nil))
+	if stRec.Code != http.StatusOK {
+		t.Fatalf("status HTTP %d", stRec.Code)
+	}
+	if strings.Contains(stRec.Body.String(), nvidiaKey) || strings.Contains(stRec.Body.String(), fakeNVIDIA.URL) {
+		t.Fatalf("status must never leak API keys or cloud URLs: %s", stRec.Body.String())
+	}
+	var st models.AIStatusResponse
+	if err := json.Unmarshal(stRec.Body.Bytes(), &st); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if len(st.Providers) != 2 || st.Providers[1].ID != "nvidia" || st.Providers[1].Label != "NVIDIA (cloud, Kimi)" {
+		t.Fatalf("unexpected providers in status: %+v", st.Providers)
+	}
+
+	// Ask using NVIDIA validates citations cleanly.
+	askReq := httptest.NewRequest(http.MethodPost, "/api/v1/ai/ask", strings.NewReader(`{"question":"Tell me about NemesIIS","provider":"nvidia"}`))
+	askReq.Host = "127.0.0.1:8080"
+	askReq.Header.Set("Content-Type", "application/json")
+	askRec := httptest.NewRecorder()
+	router.ServeHTTP(askRec, askReq)
+	if askRec.Code != http.StatusOK {
+		t.Fatalf("NVIDIA Ask expected 200, got %d (%s)", askRec.Code, askRec.Body.String())
+	}
+	var askResp models.AIAskResponse
+	_ = json.Unmarshal(askRec.Body.Bytes(), &askResp)
+	if askResp.Provider != "nvidia" || askResp.Model != "moonshotai/kimi-k2-instruct" || len(askResp.CitedSources) != 1 || len(askResp.RejectedCitations) != 1 {
+		t.Fatalf("unexpected NVIDIA Ask response: %+v", askResp)
+	}
+
+	// Explain using NVIDIA succeeds.
+	expReq := httptest.NewRequest(http.MethodPost, "/api/v1/ai/explain-pulse", strings.NewReader(`{"pulse_id":"p1","provider":"nvidia"}`))
+	expReq.Host = "127.0.0.1:8080"
+	expReq.Header.Set("Content-Type", "application/json")
+	expRec := httptest.NewRecorder()
+	router.ServeHTTP(expRec, expReq)
+	if expRec.Code != http.StatusOK || !strings.Contains(expRec.Body.String(), `"provider":"nvidia"`) {
+		t.Fatalf("NVIDIA Explain expected 200, got %d (%s)", expRec.Code, expRec.Body.String())
+	}
+
+	// Requesting unconfigured moonshot returns 503.
+	unconfReq := httptest.NewRequest(http.MethodPost, "/api/v1/ai/explain-pulse", strings.NewReader(`{"pulse_id":"p1","provider":"moonshot"}`))
+	unconfReq.Host = "127.0.0.1:8080"
+	unconfReq.Header.Set("Content-Type", "application/json")
+	unconfRec := httptest.NewRecorder()
+	router.ServeHTTP(unconfRec, unconfReq)
+	if unconfRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured provider expected 503, got %d (%s)", unconfRec.Code, unconfRec.Body.String())
+	}
+}
+
+func TestHandler_AskQuestionCountLookupAndMixedPaths(t *testing.T) {
+	pgSvc := &fakeQueryService{}
+	anSvc := &fakeAnalyticsService{
+		typesFn: func(_ context.Context, days, limit int) ([]models.CategoryCount, error) {
+			return []models.CategoryCount{
+				{Name: "IPv4", Count: 500},
+				{Name: "domain", Count: 250},
+			}, nil
+		},
+	}
+
+	retrievalHits := 0
+	fakeRet := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		retrievalHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"total_candidates":1,"results":[{"pulse_id":"p1","name":"NemesIIS","modified":"2026-12-16T00:00:00Z","snippet":"IIS RCE details","matched_on":["bm25"],"tags":["iis"],"targeted_countries":[],"industries":[],"score":4.2}]}`))
+	}))
+	defer fakeRet.Close()
+
+	fakeModel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sys := body.Messages[0].Content
+		usr := body.Messages[1].Content
+
+		var reply string
+		switch {
+		case strings.Contains(sys, "Classify a ThreatScope user question BEFORE retrieval"):
+			if strings.Contains(usr, "CVE-2026-142748") {
+				reply = `{"intent":"mixed","metric":"","days":-1,"limit":10,"country":"","industry":"","mixed_reason":"CVE counts require Pulses search."}`
+			} else if strings.Contains(usr, "indicator type") {
+				reply = `{"intent":"count_or_rank","metric":"indicator_types","days":30,"limit":10,"country":"","industry":"","mixed_reason":""}`
+			} else {
+				reply = `{"intent":"lookup","metric":"","days":-1,"limit":10,"country":"","industry":"","mixed_reason":""}`
+			}
+		case strings.Contains(sys, "ONLY the exact analytics numbers"):
+			// Intentionally return a wrong total (123 instead of 750) to verify Go HTTP handler returns ClickHouse numbers unchanged.
+			reply = `{"answer":"There are 123 total indicators."}`
+		default:
+			reply = `{"answer":"NemesIIS uses IIS [1].","cited_sources":[1],"caveats":[]}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(fmt.Sprintf(`{"model":"qwen3.5:4b","done":true,"message":{"role":"assistant","content":%q}}`, reply)))
+	}))
+	defer fakeModel.Close()
+
+	ollamaClient, _ := clients.NewHTTPOllamaClient(fakeModel.URL, "qwen3.5:4b", 30*time.Second, "10m", 4096)
+	retClient, _ := clients.NewHTTPRetrievalClient(fakeRet.URL, 5*time.Second)
+
+	aiSvc := services.NewMultiProviderAIServiceWithAnalytics(
+		pgSvc,
+		retClient,
+		anSvc,
+		[]services.AIProviderRegistration{
+			{ID: services.AIProviderOllama, Label: services.AIProviderLabelOllama, Model: "qwen3.5:4b", Cloud: false, Client: ollamaClient},
+		},
+		30*time.Second,
+		"10m",
+		4096,
+	)
+	router := NewRouterWithAnalyticsAndAI(pgSvc, anSvc, aiSvc, 30*time.Second, []string{"127.0.0.1:8080"}, nil, false)
+
+	postAsk := func(payload string) models.AIAskResponse {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/ai/ask", strings.NewReader(payload))
+		req.Host = "127.0.0.1:8080"
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/v1/ai/ask(%s) expected 200, got %d (%s)", payload, rec.Code, rec.Body.String())
+		}
+		var out models.AIAskResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode Ask response: %v", err)
+		}
+		return out
+	}
+
+	// 1. Count question: returns real ClickHouse sum 750 unchanged despite fake LLM trying 123.
+	countResp := postAsk(`{"question":"What is the indicator type breakdown?"}`)
+	if countResp.Path != "analytics" || countResp.AnalyticsTotal != 750 || len(countResp.AnalyticsItems) != 2 {
+		t.Fatalf("unexpected analytics path response: %+v", countResp)
+	}
+	if strings.Contains(countResp.Answer, "123") || !strings.Contains(countResp.Answer, "750") {
+		t.Fatalf("expected deterministic fallback keeping 750 and overriding 123, got %q", countResp.Answer)
+	}
+
+	// 2. Mixed question: returns guidance without hitting retrieval.
+	mixedResp := postAsk(`{"question":"How many pulses mention CVE-2026-142748?"}`)
+	if mixedResp.Path != "mixed" || mixedResp.AIGenerated || retrievalHits != 0 {
+		t.Fatalf("unexpected mixed path response (retrievalHits=%d): %+v", retrievalHits, mixedResp)
+	}
+
+	// 3. Lookup question: runs retrieval and returns cited sources.
+	lookupResp := postAsk(`{"question":"What does NemesIIS target?"}`)
+	if lookupResp.Path != "retrieval" || retrievalHits != 1 || len(lookupResp.CitedSources) != 1 || lookupResp.CitedSources[0] != 1 {
+		t.Fatalf("unexpected lookup path response (retrievalHits=%d): %+v", retrievalHits, lookupResp)
+	}
+}
+
 func TestHandler_EnhancedSubscribedPulsesFiltersAndRelatedEndpoint(t *testing.T) {
 	svc := &fakeQueryService{
 		relatedPulsesFn: func(_ context.Context, id string, limit int) (models.RelatedPulsesResponse, error) {
@@ -907,7 +1138,7 @@ func TestHandler_EnhancedSubscribedPulsesFiltersAndRelatedEndpoint(t *testing.T)
 				Limit:   limit,
 				Results: []models.RelatedPulseMatch{
 					{
-						Pulse:           models.PulseRecord{ID: "p-related-1", Name: "Sibling Threat", Severity: "high"},
+						Pulse:           models.PulseRecord{ID: "p-related-1", Name: "Sibling Threat"},
 						Score:           7,
 						SharedIOCCount:  1,
 						SharedIOCs:      []string{"198.51.100.7"},
@@ -922,8 +1153,8 @@ func TestHandler_EnhancedSubscribedPulsesFiltersAndRelatedEndpoint(t *testing.T)
 	}
 	router := NewRouter(svc)
 
-	// New filter query parameters forwarded cleanly.
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/pulses?malware=Cobalt+Strike&cve=CVE-2026-142748&attack_id=T1059.001&severity=critical&author=AlienVault", nil)
+	// New filter query parameters + combined industry + indicator_type forwarded cleanly.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/pulses?malware=Cobalt+Strike&cve=CVE-2026-142748&attack_id=T1059.001&author=AlienVault&industry=finance&indicator_type=IPv4", nil)
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -932,16 +1163,18 @@ func TestHandler_EnhancedSubscribedPulsesFiltersAndRelatedEndpoint(t *testing.T)
 	if svc.capturedFilters.Malware != "Cobalt Strike" ||
 		svc.capturedFilters.CVE != "CVE-2026-142748" ||
 		svc.capturedFilters.AttackID != "T1059.001" ||
-		svc.capturedFilters.Severity != "critical" ||
-		svc.capturedFilters.Author != "AlienVault" {
+		svc.capturedFilters.Author != "AlienVault" ||
+		svc.capturedFilters.Industry != "finance" ||
+		svc.capturedFilters.IndicatorType != "IPv4" {
 		t.Fatalf("unexpected captured filters: %+v", svc.capturedFilters)
 	}
 
-	// Invalid severity -> 400.
-	recBadSev := httptest.NewRecorder()
-	router.ServeHTTP(recBadSev, httptest.NewRequest(http.MethodGet, "/api/v1/pulses?severity=catastrophic", nil))
-	if recBadSev.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for invalid severity, got %d", recBadSev.Code)
+	// Removed severity query parameter -> rejected cleanly as unknown parameter (400).
+	recRemovedSev := httptest.NewRequest(http.MethodGet, "/api/v1/pulses?severity=critical", nil)
+	recSev := httptest.NewRecorder()
+	router.ServeHTTP(recSev, recRemovedSev)
+	if recSev.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when removed severity query param is sent, got %d", recSev.Code)
 	}
 
 	// Related pulses endpoint -> 200, 404, 400.
@@ -1009,4 +1242,146 @@ func TestHandler_PulseTimelineEndpoint(t *testing.T) {
 	if recBadQuery.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for extra query param on timeline, got %d", recBadQuery.Code)
 	}
+}
+
+
+func TestHandler_AskQuestionTracePaths(t *testing.T) {
+	pgSvc := &fakeQueryService{}
+	anSvc := &fakeAnalyticsService{
+		timelineFn: func(_ context.Context, days int) ([]models.TimelinePoint, error) {
+			return []models.TimelinePoint{
+				{Date: "2026-12-10", Count: 18},
+				{Date: "2026-12-11", Count: 24},
+			}, nil
+		},
+	}
+
+	fakeRet := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"total_candidates": 2,
+			"results": [
+				{
+					"pulse_id": "p-phish-100",
+					"name": "APT Phishing Kit Telemetry",
+					"modified": "2026-12-12T00:00:00Z",
+					"snippet": "Adversary-in-the-middle phishing kit targeting SSO portals.",
+					"matched_on": ["name", "tags"],
+					"tags": ["phishing", "sso"],
+					"targeted_countries": ["United States"],
+					"industries": ["Technology"],
+					"score": 7.91
+				}
+			]
+		}`))
+	}))
+	defer fakeRet.Close()
+
+	fakeModel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sys := body.Messages[0].Content
+		usr := body.Messages[1].Content
+
+		var reply string
+		switch {
+		case strings.Contains(sys, "Classify a ThreatScope user question BEFORE retrieval"):
+			if strings.Contains(usr, "explain their techniques") {
+				reply = `{"intent":"mixed","metric":"","days":-1,"limit":10,"country":"","industry":"","mixed_reason":"Cannot compute an exact count of phishing attacks while simultaneously summarizing campaign techniques."}`
+			} else if strings.Contains(usr, "How many threat pulses were added recently") {
+				reply = `{"intent":"count_or_rank","metric":"pulses_over_time","days":30,"limit":10,"country":"","industry":"","mixed_reason":""}`
+			} else {
+				reply = `{"intent":"lookup","metric":"","days":-1,"limit":10,"country":"","industry":"","mixed_reason":""}`
+			}
+		case strings.Contains(sys, "ONLY the exact analytics numbers"):
+			reply = `{"answer":"Live ClickHouse analytics recorded 42 collected pulses across the last 30 days."}`
+		default:
+			reply = `{"answer":"Recent phishing campaigns rely on adversary-in-the-middle kits targeting SSO logins [1].","cited_sources":[1],"caveats":[]}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(fmt.Sprintf(`{
+			"id": "cmpl-http-trace",
+			"choices": [{"message": {"role": "assistant", "content": %q}}],
+			"usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150}
+		}`, reply)))
+	}))
+	defer fakeModel.Close()
+
+	aiClient, err := clients.NewHTTPOpenAICompatClient(clients.OpenAICompatConfig{
+		Provider: "nvidia",
+		BaseURL:  fakeModel.URL,
+		APIKey:   "nvapi_http_trace_key",
+		Model:    "moonshotai/kimi-k3.1-pro",
+		Timeout:  10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPOpenAICompatClient failed: %v", err)
+	}
+	retClient, err := clients.NewHTTPRetrievalClient(fakeRet.URL, 5*time.Second)
+	if err != nil {
+		t.Fatalf("NewHTTPRetrievalClient failed: %v", err)
+	}
+
+	aiSvc := services.NewMultiProviderAIServiceWithAnalytics(
+		pgSvc,
+		retClient,
+		anSvc,
+		[]services.AIProviderRegistration{
+			{ID: services.AIProviderNVIDIA, Label: services.AIProviderLabelNVIDIA, Model: "moonshotai/kimi-k3.1-pro", Cloud: true, Client: aiClient},
+		},
+		30*time.Second,
+		"10m",
+		4096,
+	)
+	router := NewRouterWithAnalyticsAndAI(pgSvc, anSvc, aiSvc, 30*time.Second, []string{"127.0.0.1:8080"}, nil, false)
+
+	postJSON := func(payload string) ([]byte, models.AIAskResponse) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/ai/ask", strings.NewReader(payload))
+		req.Host = "127.0.0.1:8080"
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/v1/ai/ask expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var parsed models.AIAskResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+			t.Fatalf("decode response failed: %v", err)
+		}
+		return rec.Body.Bytes(), parsed
+	}
+
+	// Verify include_trace=false omits trace.
+	rawOff, offResp := postJSON(`{"question":"What are the recent phishing campaigns?","include_trace":false}`)
+	if offResp.Trace != nil || strings.Contains(string(rawOff), `"trace"`) {
+		t.Fatalf("expected trace omitted when include_trace=false, got: %s", string(rawOff))
+	}
+
+	// 1. Lookup
+	rawLookup, lookupResp := postJSON(`{"question":"What are the recent phishing campaigns?","include_trace":true}`)
+	if lookupResp.Path != "retrieval" || lookupResp.Trace == nil || lookupResp.Trace.Retrieval == nil || lookupResp.Trace.Analytics != nil {
+		t.Fatalf("unexpected lookup HTTP trace: %+v", lookupResp)
+	}
+	if strings.Contains(fmt.Sprintf("%+v", lookupResp.Trace), "nvapi_http_trace_key") {
+		t.Fatal("API key must never appear in trace output")
+	}
+	t.Logf("TRACE_EXAMPLE_LOOKUP=%s", string(rawLookup))
+
+	// 2. Analytics
+	rawAna, anaResp := postJSON(`{"question":"How many threat pulses were added recently?","include_trace":true}`)
+	if anaResp.Path != "analytics" || anaResp.Trace == nil || anaResp.Trace.Analytics == nil || anaResp.Trace.Retrieval != nil || anaResp.Trace.Analytics.TotalResult != 42 {
+		t.Fatalf("unexpected analytics HTTP trace: %+v", anaResp)
+	}
+	t.Logf("TRACE_EXAMPLE_ANALYTICS=%s", string(rawAna))
+
+	// 3. Mixed
+	rawMixed, mixedResp := postJSON(`{"question":"How many phishing attacks happened and explain their techniques?","include_trace":true}`)
+	if mixedResp.Path != "mixed" || mixedResp.Trace == nil || mixedResp.Trace.Classification == nil || mixedResp.Trace.Retrieval != nil || mixedResp.Trace.Analytics != nil {
+		t.Fatalf("unexpected mixed HTTP trace: %+v", mixedResp)
+	}
+	t.Logf("TRACE_EXAMPLE_MIXED=%s", string(rawMixed))
 }

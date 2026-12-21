@@ -63,6 +63,11 @@ const (
 	MinOllamaNumCtx        = 2048
 	MaxOllamaNumCtx        = 32768
 
+	DefaultMoonshotBaseURL = "https://api.moonshot.ai/v1"
+	DefaultMoonshotModel   = "kimi-k2-0711-preview"
+	DefaultNVIDIABaseURL   = "https://integrate.api.nvidia.com/v1"
+	DefaultNVIDIAModel     = ""
+
 	DefaultRetrievalURL     = "http://127.0.0.1:8090"
 	DefaultRetrievalTimeout = 5 * time.Second
 )
@@ -250,7 +255,15 @@ func LoadAnalyticsConfig(serverWriteTimeout time.Duration) (AnalyticsConfig, err
 	return cfg, nil
 }
 
-// OllamaConfig holds validated local Ollama settings for Ask ThreatScope.
+// CloudAIProviderConfig holds validated optional OpenAI-compatible cloud provider settings.
+type CloudAIProviderConfig struct {
+	Enabled bool
+	APIKey  string
+	BaseURL string
+	Model   string
+}
+
+// OllamaConfig holds validated AI assistant settings (local Ollama plus optional Moonshot and NVIDIA cloud providers).
 type OllamaConfig struct {
 	BaseURL      string
 	Model        string
@@ -258,6 +271,8 @@ type OllamaConfig struct {
 	KeepAlive    string
 	NumCtx       int
 	AllowedHosts []string
+	Moonshot     CloudAIProviderConfig
+	NVIDIA       CloudAIProviderConfig
 }
 
 // LoadOllamaConfig reads and validates local Ollama settings from .env and environment variables.
@@ -320,6 +335,44 @@ func LoadOllamaConfig(listenAddr string) (OllamaConfig, error) {
 		return OllamaConfig{}, err
 	}
 
+	if cfg.Moonshot, err = loadCloudAIProviderConfig("MOONSHOT", DefaultMoonshotBaseURL, DefaultMoonshotModel); err != nil {
+		return OllamaConfig{}, err
+	}
+	if cfg.NVIDIA, err = loadCloudAIProviderConfig("NVIDIA", DefaultNVIDIABaseURL, DefaultNVIDIAModel); err != nil {
+		return OllamaConfig{}, err
+	}
+
+	return cfg, nil
+}
+
+func loadCloudAIProviderConfig(prefix, defaultBaseURL, defaultModel string) (CloudAIProviderConfig, error) {
+	cfg := CloudAIProviderConfig{
+		APIKey:  strings.TrimSpace(os.Getenv(prefix + "_API_KEY")),
+		BaseURL: defaultBaseURL,
+		Model:   defaultModel,
+	}
+
+	if rawURL := strings.TrimSpace(os.Getenv(prefix + "_BASE_URL")); rawURL != "" {
+		parsed, err := url.Parse(rawURL)
+		if err != nil {
+			return CloudAIProviderConfig{}, fmt.Errorf("invalid %s_BASE_URL %q: %w", prefix, rawURL, err)
+		}
+		if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return CloudAIProviderConfig{}, fmt.Errorf("invalid %s_BASE_URL %q: expected http:// or https:// URL with host", prefix, rawURL)
+		}
+		if parsed.User != nil {
+			return CloudAIProviderConfig{}, fmt.Errorf("invalid %s_BASE_URL %q: embedded userinfo is not allowed", prefix, rawURL)
+		}
+		parsed.RawQuery = ""
+		parsed.Fragment = ""
+		cfg.BaseURL = strings.TrimRight(parsed.String(), "/")
+	}
+
+	if rawModel := strings.TrimSpace(os.Getenv(prefix + "_MODEL")); rawModel != "" {
+		cfg.Model = rawModel
+	}
+
+	cfg.Enabled = cfg.APIKey != "" && cfg.Model != ""
 	return cfg, nil
 }
 

@@ -53,9 +53,22 @@ type retrievalQueryResponse struct {
 	Error           string           `json:"error,omitempty"`
 }
 
+// RetrievalTraceResult holds retrieved hits alongside service metadata and timing.
+type RetrievalTraceResult struct {
+	BaseURL         string
+	TotalCandidates int
+	DurationMs      int64
+	Hits            []RetrievedPulse
+}
+
 // RetrievalClient retrieves up to 3 relevant ThreatScope pulses for grounded Ask answers.
 type RetrievalClient interface {
 	RetrievePulses(ctx context.Context, req RetrievalQueryRequest) ([]RetrievedPulse, error)
+}
+
+// RetrievalTracer is optionally implemented by RetrievalClient to expose URL, candidate counts, and timing.
+type RetrievalTracer interface {
+	RetrievePulsesWithMeta(ctx context.Context, req RetrievalQueryRequest) (RetrievalTraceResult, error)
 }
 
 // HTTPRetrievalClient implements RetrievalClient over local net/http without redirects.
@@ -65,7 +78,10 @@ type HTTPRetrievalClient struct {
 	httpClient *http.Client
 }
 
-var _ RetrievalClient = (*HTTPRetrievalClient)(nil)
+var (
+	_ RetrievalClient = (*HTTPRetrievalClient)(nil)
+	_ RetrievalTracer = (*HTTPRetrievalClient)(nil)
+)
 
 // NewHTTPRetrievalClient constructs an HTTP client pointing to the local Rust retrieval service.
 func NewHTTPRetrievalClient(baseURL string, timeout time.Duration) (*HTTPRetrievalClient, error) {
@@ -76,6 +92,11 @@ func NewHTTPRetrievalClient(baseURL string, timeout time.Duration) (*HTTPRetriev
 	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		return nil, fmt.Errorf("invalid retrieval URL %q: expected http or https host", baseURL)
 	}
+	if parsed.User != nil {
+		return nil, fmt.Errorf("invalid retrieval URL %q: embedded userinfo is not allowed", baseURL)
+	}
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
@@ -93,8 +114,18 @@ func NewHTTPRetrievalClient(baseURL string, timeout time.Duration) (*HTTPRetriev
 
 // RetrievePulses executes POST /retrieve and returns at most 3 retrieved pulses.
 func (c *HTTPRetrievalClient) RetrievePulses(ctx context.Context, payload RetrievalQueryRequest) ([]RetrievedPulse, error) {
+	res, err := c.RetrievePulsesWithMeta(ctx, payload)
+	if err != nil {
+		return nil, err
+	}
+	return res.Hits, nil
+}
+
+// RetrievePulsesWithMeta executes POST /retrieve and returns hits plus base URL, total candidates, and duration.
+func (c *HTTPRetrievalClient) RetrievePulsesWithMeta(ctx context.Context, payload RetrievalQueryRequest) (RetrievalTraceResult, error) {
+	started := time.Now()
 	if c == nil || c.httpClient == nil {
-		return nil, fmt.Errorf("%w: client not initialized", ErrRetrievalUnavailable)
+		return RetrievalTraceResult{}, fmt.Errorf("%w: client not initialized", ErrRetrievalUnavailable)
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -105,12 +136,12 @@ func (c *HTTPRetrievalClient) RetrievePulses(ctx context.Context, payload Retrie
 
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return nil, fmt.Errorf("marshal retrieval request: %w", err)
+		return RetrievalTraceResult{}, fmt.Errorf("marshal retrieval request: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+"/retrieve", bytes.NewReader(bodyBytes))
 	if err != nil {
-		return nil, fmt.Errorf("create retrieval request: %w", err)
+		return RetrievalTraceResult{}, fmt.Errorf("create retrieval request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -118,28 +149,28 @@ func (c *HTTPRetrievalClient) RetrievePulses(ctx context.Context, payload Retrie
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-			return nil, context.Canceled
+			return RetrievalTraceResult{}, context.Canceled
 		}
 		var netErr net.Error
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
-			return nil, fmt.Errorf("%w: %v", ErrRetrievalTimeout, err)
+			return RetrievalTraceResult{}, fmt.Errorf("%w: %v", ErrRetrievalTimeout, err)
 		}
-		return nil, fmt.Errorf("%w: %v", ErrRetrievalUnavailable, err)
+		return RetrievalTraceResult{}, fmt.Errorf("%w: %v", ErrRetrievalUnavailable, err)
 	}
 	defer resp.Body.Close()
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxRetrievalResponseBytes+1))
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-			return nil, context.Canceled
+			return RetrievalTraceResult{}, context.Canceled
 		}
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-			return nil, fmt.Errorf("%w: %v", ErrRetrievalTimeout, err)
+			return RetrievalTraceResult{}, fmt.Errorf("%w: %v", ErrRetrievalTimeout, err)
 		}
-		return nil, fmt.Errorf("%w: read response: %v", ErrRetrievalUnavailable, err)
+		return RetrievalTraceResult{}, fmt.Errorf("%w: read response: %v", ErrRetrievalUnavailable, err)
 	}
 	if len(respBody) > maxRetrievalResponseBytes {
-		return nil, fmt.Errorf("%w: response exceeded %d bytes", ErrRetrievalBadResponse, maxRetrievalResponseBytes)
+		return RetrievalTraceResult{}, fmt.Errorf("%w: response exceeded %d bytes", ErrRetrievalBadResponse, maxRetrievalResponseBytes)
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -149,14 +180,14 @@ func (c *HTTPRetrievalClient) RetrievePulses(ctx context.Context, payload Retrie
 			msg = strings.TrimSpace(errEnv.Error)
 		}
 		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusServiceUnavailable {
-			return nil, fmt.Errorf("%w: status %d: %s", ErrRetrievalUnavailable, resp.StatusCode, msg)
+			return RetrievalTraceResult{}, fmt.Errorf("%w: status %d: %s", ErrRetrievalUnavailable, resp.StatusCode, msg)
 		}
-		return nil, fmt.Errorf("%w: status %d: %s", ErrRetrievalBadResponse, resp.StatusCode, msg)
+		return RetrievalTraceResult{}, fmt.Errorf("%w: status %d: %s", ErrRetrievalBadResponse, resp.StatusCode, msg)
 	}
 
 	var parsed retrievalQueryResponse
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
-		return nil, fmt.Errorf("%w: decode response JSON: %v", ErrRetrievalBadResponse, err)
+		return RetrievalTraceResult{}, fmt.Errorf("%w: decode response JSON: %v", ErrRetrievalBadResponse, err)
 	}
 	if len(parsed.Results) > 3 {
 		parsed.Results = parsed.Results[:3]
@@ -164,5 +195,10 @@ func (c *HTTPRetrievalClient) RetrievePulses(ctx context.Context, payload Retrie
 	if parsed.Results == nil {
 		parsed.Results = []RetrievedPulse{}
 	}
-	return parsed.Results, nil
+	return RetrievalTraceResult{
+		BaseURL:         c.baseURL,
+		TotalCandidates: parsed.TotalCandidates,
+		DurationMs:      time.Since(started).Milliseconds(),
+		Hits:            parsed.Results,
+	}, nil
 }

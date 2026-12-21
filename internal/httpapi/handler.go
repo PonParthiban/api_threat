@@ -23,7 +23,7 @@ import (
 	"alienvault-collector/internal/services"
 )
 
-const productionCSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+const productionCSP = "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self' data:; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
 
 type apiErrorBody struct {
 	Code    string `json:"code"`
@@ -225,7 +225,6 @@ func (h *Handler) handleListPulses(w http.ResponseWriter, r *http.Request) {
 		"malware",
 		"cve",
 		"attack_id",
-		"severity",
 		"author",
 		"modified_from",
 		"modified_to",
@@ -434,6 +433,7 @@ func (h *Handler) handleAIStatus(w http.ResponseWriter, r *http.Request) {
 	if h.ai == nil {
 		writeJSON(w, http.StatusOK, models.AIStatusResponse{
 			Configured:     false,
+			Providers:      []models.AIProviderOption{},
 			TimeoutSeconds: int(h.aiTimeout.Seconds()),
 		})
 		return
@@ -449,7 +449,7 @@ func (h *Handler) handleAISearchFilters(w http.ResponseWriter, r *http.Request) 
 	if !decodeStrictJSONBody(w, r, &req) {
 		return
 	}
-	resp, err := h.ai.SuggestPulseFilters(r.Context(), req.Question)
+	resp, err := h.ai.SuggestPulseFiltersWithProvider(r.Context(), req.Question, req.Provider)
 	if err != nil {
 		h.writeServiceError(w, err)
 		return
@@ -465,7 +465,7 @@ func (h *Handler) handleAIExplainPulse(w http.ResponseWriter, r *http.Request) {
 	if !decodeStrictJSONBody(w, r, &req) {
 		return
 	}
-	resp, err := h.ai.ExplainPulse(r.Context(), req.PulseID)
+	resp, err := h.ai.ExplainPulseWithProvider(r.Context(), req.PulseID, req.Provider)
 	if err != nil {
 		h.writeServiceError(w, err)
 		return
@@ -756,12 +756,6 @@ func parsePulseFilterParams(q url.Values) (models.PulseFilterParams, error) {
 	}
 	if params.AttackID, err = singleQueryValue(q, "attack_id"); err != nil {
 		return params, err
-	}
-	if params.Severity, err = singleQueryValue(q, "severity"); err != nil {
-		return params, err
-	}
-	if params.Severity != "" && !models.IsValidSeverity(params.Severity) {
-		return params, errors.New("'severity' must be one of critical, high, medium, low, unknown")
 	}
 	if params.Author, err = singleQueryValue(q, "author"); err != nil {
 		return params, err
