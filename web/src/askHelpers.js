@@ -49,8 +49,14 @@ export function findProviderMeta(status, selectedId) {
 
 export function formatAskPathBadge(askResult) {
   if (!askResult) return "";
+  if (askResult.path === "tool") {
+    return "Answered from live database tool";
+  }
   if (askResult.path === "analytics") {
     return "Answered from live analytics";
+  }
+  if (askResult.path === "clarification") {
+    return "Clarification requested";
   }
   if (askResult.path === "mixed") {
     return "Use Search or Analytics";

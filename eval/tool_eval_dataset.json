@@ -1,0 +1,19 @@
+{
+  "version": "1.0.0",
+  "created_at": "2026-12-31T21:48:00+05:30",
+  "description": "Additional Phase 2 evaluation questions specifically testing bounded read-only database tool calling.",
+  "questions": [
+    { "id": "T1", "category": "db_count", "question": "How many pulses are in the database?", "expected_path": "tool", "expected_tool": "count_pulses" },
+    { "id": "T2", "category": "country_count", "question": "How many threats are in India?", "expected_path": "tool", "expected_tool": "count_pulses" },
+    { "id": "T3", "category": "country_date_count", "question": "How many threats are in India today?", "expected_path": "tool", "expected_tool": "count_pulses" },
+    { "id": "T4", "category": "collected_date_count", "question": "How many threats were collected today?", "expected_path": "tool", "expected_tool": "count_pulses" },
+    { "id": "T5", "category": "combined_filter_count", "question": "How many malware pulses affect the finance industry?", "expected_path": "tool", "expected_tool": "count_pulses" },
+    { "id": "T6", "category": "combined_filter_count", "question": "How many malware pulses target Healthcare in United States?", "expected_path": "tool", "expected_tool": "count_pulses" },
+    { "id": "T7", "category": "cve_count", "question": "How many pulses mention CVE-2026-142748?", "expected_path": "tool", "expected_tool": "count_pulses" },
+    { "id": "T8", "category": "attack_count", "question": "How many pulses use T1027?", "expected_path": "tool", "expected_tool": "count_pulses" },
+    { "id": "T9", "category": "collection_status", "question": "What is the current collection status?", "expected_path": "tool", "expected_tool": "get_collection_status" },
+    { "id": "T10", "category": "indicator_lookup", "question": "Find IOC 149.104.111.71.", "expected_path": "tool", "expected_tool": "search_indicators" },
+    { "id": "T11", "category": "unsupported_metric", "question": "How many critical threats are in the database?", "expected_path": "tool", "expected_tool": "count_pulses" },
+    { "id": "T12", "category": "ambiguous", "question": "Tell me about the attack.", "expected_path": "clarification", "expected_tool": "" }
+  ]
+}

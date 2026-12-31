@@ -657,8 +657,8 @@ func TestAskQuestion_CountOverrideLookupCitationsAndMixedFallback(t *testing.T) 
 		4096,
 	)
 
-	// 1. Count question: ClickHouse returns 1337 directly (0 LLM calls, no phrasing risk).
-	countResp, err := svc.AskQuestion(context.Background(), models.AIAskRequest{Question: "How many pulses in the last 30 days?"})
+	// 1. Time-series count question: ClickHouse returns 1337 directly (0 LLM calls, no phrasing risk).
+	countResp, err := svc.AskQuestion(context.Background(), models.AIAskRequest{Question: "Show pulses over time in the last 30 days"})
 	if err != nil {
 		t.Fatalf("count AskQuestion failed: %v", err)
 	}
@@ -712,8 +712,8 @@ func TestAskQuestion_CountOverrideLookupCitationsAndMixedFallback(t *testing.T) 
 	if analyticsCalls != beforeAnalytics || retrievalCalls != beforeRetrieval {
 		t.Fatalf("mixed question must call neither ClickHouse nor retrieval; calls changed")
 	}
-	if mixedResp.Path != "mixed" || mixedResp.AIGenerated || !strings.Contains(mixedResp.Answer, "Pulses Search") || !strings.Contains(mixedResp.Answer, "Threat Analytics") {
-		t.Fatalf("unexpected mixed Ask response: %+v", mixedResp)
+	if mixedResp.Path != "tool" || mixedResp.AIGenerated || !strings.Contains(mixedResp.Answer, "CVE-2026-142748") {
+		t.Fatalf("unexpected tool CVE count Ask response: %+v", mixedResp)
 	}
 }
 

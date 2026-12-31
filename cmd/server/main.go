@@ -229,6 +229,9 @@ func main() {
 		checkpointRepo,
 		collectSched,
 	)
+	if setter, ok := aiService.(interface{ SetCollectionStatusProvider(services.CollectionStatusProvider) }); ok {
+		setter.SetCollectionStatusProvider(collectionStatusSvc)
+	}
 
 	uiFS, hasUI := web.DistFS()
 	if hasUI {

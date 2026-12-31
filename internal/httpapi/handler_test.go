@@ -1114,10 +1114,10 @@ func TestHandler_AskQuestionCountLookupAndMixedPaths(t *testing.T) {
 		t.Fatalf("expected deterministic fallback keeping 750 and overriding 123, got %q", countResp.Answer)
 	}
 
-	// 2. Mixed question: returns guidance without hitting retrieval.
+	// 2. CVE count question: handled directly via read-only PostgreSQL count_pulses tool without hitting retrieval.
 	mixedResp := postAsk(`{"question":"How many pulses mention CVE-2026-142748?"}`)
-	if mixedResp.Path != "mixed" || mixedResp.AIGenerated || retrievalHits != 0 {
-		t.Fatalf("unexpected mixed path response (retrievalHits=%d): %+v", retrievalHits, mixedResp)
+	if mixedResp.Path != "tool" || mixedResp.AIGenerated || retrievalHits != 0 || !strings.Contains(mixedResp.Answer, "CVE-2026-142748") {
+		t.Fatalf("unexpected tool CVE count response (retrievalHits=%d): %+v", retrievalHits, mixedResp)
 	}
 
 	// 3. Lookup question: runs retrieval and returns cited sources.

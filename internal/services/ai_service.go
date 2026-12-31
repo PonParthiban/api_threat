@@ -99,6 +99,7 @@ type OllamaAIService struct {
 	ollama          clients.OllamaClient
 	retrieval       clients.RetrievalClient
 	analytics       AnalyticsQueryService
+	collection      CollectionStatusProvider
 	providers       map[string]AIProviderRegistration
 	providerOrder   []string
 	defaultProvider string
@@ -297,6 +298,15 @@ func NewMultiProviderAIServiceWithAnalytics(
 		providerSems:    providerSems,
 		traceCache:      make(map[string]cachedTraceEntry, maxCachedTraces),
 	}
+}
+
+// SetCollectionStatusProvider wires the optional read-only collection status service for
+// hybrid tool calling (get_collection_status) without changing existing constructors.
+func (s *OllamaAIService) SetCollectionStatusProvider(provider CollectionStatusProvider) {
+	if s == nil {
+		return
+	}
+	s.collection = provider
 }
 
 func defaultProviderLabel(id string) string {
@@ -1226,6 +1236,23 @@ func (s *OllamaAIService) AskQuestion(ctx context.Context, req models.AIAskReque
 		}
 		finalizeAndCache(&resp)
 		return resp, nil
+	}
+
+	// Hybrid deterministic read-only tool routes (exact PostgreSQL counts, collection status,
+	// pure exact IOC lookup, and honest severity keyword counts) run before any LLM call.
+	toolRegistry := NewThreatScopeToolRegistry(s.queries, s.retrieval, s.analytics, s.collection, DefaultToolTimeout)
+	toolExec := NewToolExecutor(toolRegistry)
+	if toolResp, handled := s.tryHybridToolRoute(ctx, reg, question, req, parsedQuery, toolExec); handled {
+		finalPathForLog = toolResp.Path
+		trace.ToolCalls = toolExec.TraceCalls()
+		trace.Classification = &models.AIAskTraceClassification{
+			SelectedPath:         toolResp.Path,
+			ClassificationSource: "deterministic_tool",
+			Intent:               toolResp.Path,
+			Days:                 parsedQuery.Days,
+		}
+		finalizeAndCache(&toolResp)
+		return toolResp, nil
 	}
 
 	// Deterministic pre-guards for counting questions that global ClickHouse analytics cannot answer honestly.
@@ -2279,9 +2306,9 @@ func (s *OllamaAIService) buildAskPrompt(question string, retrieved []clients.Re
 			MatchedOn:         matchedOn,
 			MatchedIOCs:       dedupeStrings(r.MatchedIOCs, 4),
 			MatchedCVEs:       dedupeStrings(r.MatchedCVEs, 4),
-			MatchedAttackIDs:  dedupeStrings(r.MatchedAttackIDs, 4),
+			MatchedAttackIDs:  formatAttackIDsWithNames(r.MatchedAttackIDs, 4),
 			MalwareFamilies:   dedupeStrings(r.MalwareFamilies, 4),
-			AttackIDs:         dedupeStrings(r.AttackIDs, 5),
+			AttackIDs:         formatAttackIDsWithNames(r.AttackIDs, 5),
 			Adversary:         truncateRunes(strings.TrimSpace(r.Adversary), 64),
 			Tags:              dedupeStrings(r.Tags, 3),
 			TargetedCountries: dedupeStrings(r.TargetedCountries, 2),

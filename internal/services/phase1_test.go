@@ -78,7 +78,7 @@ func TestBuildAskPrompt_IncludesExactMatchEvidence(t *testing.T) {
 	if len(sources) != 1 {
 		t.Fatalf("expected 1 source, got %d", len(sources))
 	}
-	for _, want := range []string{`"matched_on"`, `"matched_iocs"`, `"149.104.111.71"`, `"matched_attack_ids"`, `"T1027"`, `"Cobalt Strike"`, `"Rhysida"`} {
+	for _, want := range []string{`"matched_on"`, `"matched_iocs"`, `"149.104.111.71"`, `"matched_attack_ids"`, `"T1027 (Obfuscated Files or Information)"`, `"Cobalt Strike"`, `"Rhysida"`} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("expected prompt to include %s, got: %s", want, prompt)
 		}
@@ -115,15 +115,15 @@ func TestAskQuestion_DeterministicGuardsAndTraceCache(t *testing.T) {
 		t.Fatalf("expected trace_id %q cached", ambResp.TraceID)
 	}
 
-	// Severity count -> honest mixed refusal, 0 LLM calls.
+	// Severity count -> honest tool disclaimer + keyword count, 0 LLM calls.
 	sevResp, err := svc.AskQuestion(context.Background(), models.AIAskRequest{Question: "How many critical threats are in the database?"})
-	if err != nil || sevResp.Path != "mixed" || llm.calls != 0 {
-		t.Fatalf("expected mixed refusal with 0 LLM calls for severity count, got resp=%+v err=%v calls=%d", sevResp, err, llm.calls)
+	if err != nil || sevResp.Path != "tool" || !strings.Contains(sevResp.Answer, "do not have a severity") || llm.calls != 0 {
+		t.Fatalf("expected honest severity disclaimer via tool with 0 LLM calls, got resp=%+v err=%v calls=%d", sevResp, err, llm.calls)
 	}
 
-	// collected_at count -> honest mixed refusal, 0 LLM calls.
+	// collected_at count -> exact PostgreSQL tool query, 0 LLM calls.
 	colResp, err := svc.AskQuestion(context.Background(), models.AIAskRequest{Question: "How many threats were collected today?"})
-	if err != nil || colResp.Path != "mixed" || llm.calls != 0 {
-		t.Fatalf("expected mixed refusal with 0 LLM calls for collected_at count, got resp=%+v err=%v calls=%d", colResp, err, llm.calls)
+	if err != nil || colResp.Path != "tool" || llm.calls != 0 {
+		t.Fatalf("expected collected_at count via tool with 0 LLM calls, got resp=%+v err=%v calls=%d", colResp, err, llm.calls)
 	}
 }
