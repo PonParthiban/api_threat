@@ -41,6 +41,10 @@ export async function fetchHealth(signal) {
   return { ok: resp.ok, status: resp.status, data };
 }
 
+export function fetchCollectionStatus(signal) {
+  return requestJSON("/api/v1/collection/status", signal);
+}
+
 export function fetchPulses({ limit = 20, offset = 0, filters = {}, signal }) {
   const params = new URLSearchParams({
     limit: String(limit),
@@ -204,6 +208,10 @@ async function postJSON(url, body, signal) {
 
 export function fetchAIStatus(signal) {
   return requestJSON("/api/v1/ai/status", signal);
+}
+
+export function fetchAITrace(traceId, signal) {
+  return requestJSON(`/api/v1/ai/traces/${encodeURIComponent(traceId)}`, signal);
 }
 
 export function aiSearchFilters({ question, provider = "", signal }) {

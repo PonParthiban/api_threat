@@ -25,14 +25,17 @@ pub struct PulseInput {
     pub tags: Vec<String>,
     pub targeted_countries: Vec<String>,
     pub industries: Vec<String>,
+    pub malware_families: Vec<String>,
     pub attack_ids: Vec<String>,
+    pub adversary: String,
     pub modified_epoch: i64,
     pub modified_iso: String,
     pub indicators: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct RetrieveRequest {
+    #[serde(default)]
     pub query: String,
     #[serde(default)]
     pub country: String,
@@ -42,6 +45,8 @@ pub struct RetrieveRequest {
     pub modified_from: String,
     #[serde(default)]
     pub modified_to: String,
+    #[serde(default)]
+    pub sort_by: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -51,9 +56,15 @@ pub struct RetrieveHit {
     pub modified: String,
     pub snippet: String,
     pub matched_on: Vec<String>,
+    pub matched_iocs: Vec<String>,
+    pub matched_cves: Vec<String>,
+    pub matched_attack_ids: Vec<String>,
     pub tags: Vec<String>,
     pub targeted_countries: Vec<String>,
     pub industries: Vec<String>,
+    pub malware_families: Vec<String>,
+    pub attack_ids: Vec<String>,
+    pub adversary: String,
     pub score: f64,
 }
 
@@ -83,6 +94,9 @@ struct StoredDoc {
     countries_lower: HashSet<String>,
     industries: Vec<String>,
     industries_lower: HashSet<String>,
+    malware_families: Vec<String>,
+    attack_ids: Vec<String>,
+    adversary: String,
     modified_epoch: i64,
     modified_iso: String,
     name_len: u32,
@@ -132,9 +146,18 @@ impl SearchIndex {
         let mut total_indicators: usize = 0;
 
         for (doc_id, p) in pulses.into_iter().enumerate() {
-            let name_tokens = tokenize_text(&p.name);
-            let joined_tags = p.tags.join(" ");
-            let tags_tokens = tokenize_text(&joined_tags);
+            let mut name_text = p.name.clone();
+            if !p.adversary.trim().is_empty() {
+                name_text.push(' ');
+                name_text.push_str(p.adversary.trim());
+            }
+            let name_tokens = tokenize_text(&name_text);
+            let mut tags_combined = p.tags.join(" ");
+            if !p.malware_families.is_empty() {
+                tags_combined.push(' ');
+                tags_combined.push_str(&p.malware_families.join(" "));
+            }
+            let tags_tokens = tokenize_text(&tags_combined);
             let desc_tokens = tokenize_text(&p.description);
 
             let name_len = name_tokens.len() as u32;
@@ -253,6 +276,9 @@ impl SearchIndex {
                 countries_lower,
                 industries: p.industries,
                 industries_lower,
+                malware_families: p.malware_families,
+                attack_ids: p.attack_ids,
+                adversary: p.adversary,
                 modified_epoch: p.modified_epoch,
                 modified_iso: p.modified_iso,
                 name_len,
@@ -316,20 +342,84 @@ impl SearchIndex {
 
         let country_filter = req.country.trim().to_ascii_lowercase();
         let industry_filter = req.industry.trim().to_ascii_lowercase();
+        let sort_recent = req.sort_by.trim().eq_ignore_ascii_case("recent");
 
         let extracted = extract_query_entities(&req.query);
-        if extracted.is_empty() || self.docs.is_empty() {
+        let has_date_or_meta_filter = from_epoch.is_some()
+            || to_epoch.is_some()
+            || !country_filter.is_empty()
+            || !industry_filter.is_empty();
+        if self.docs.is_empty() || (extracted.is_empty() && !(sort_recent || has_date_or_meta_filter)) {
             return Ok(RetrieveResponse {
                 results: Vec::new(),
                 total_candidates: 0,
             });
         }
 
+        // Handle pure recency or date/metadata listing (no search terms left after parsing).
+        if extracted.is_empty() {
+            let mut filtered: Vec<usize> = self
+                .docs
+                .iter()
+                .enumerate()
+                .filter(|(_, doc)| {
+                    (country_filter.is_empty() || doc.countries_lower.contains(&country_filter))
+                        && (industry_filter.is_empty()
+                            || doc.industries_lower.contains(&industry_filter))
+                        && from_epoch.map_or(true, |min_e| doc.modified_epoch >= min_e)
+                        && to_epoch.map_or(true, |max_e| doc.modified_epoch <= max_e)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            let total_candidates = filtered.len();
+            filtered.sort_by(|&a, &b| {
+                self.docs[b]
+                    .modified_epoch
+                    .cmp(&self.docs[a].modified_epoch)
+                    .then_with(|| self.docs[a].id.cmp(&self.docs[b].id))
+            });
+            let results = filtered
+                .into_iter()
+                .take(MAX_RESULTS)
+                .map(|doc_id| {
+                    let doc = &self.docs[doc_id];
+                    RetrieveHit {
+                        pulse_id: doc.id.clone(),
+                        name: doc.name.clone(),
+                        modified: doc.modified_iso.clone(),
+                        snippet: build_snippet(&doc.description, &[], MAX_SNIPPET_CHARS),
+                        matched_on: vec!["recency".to_string()],
+                        matched_iocs: vec![],
+                        matched_cves: vec![],
+                        matched_attack_ids: vec![],
+                        tags: doc.tags.iter().take(8).cloned().collect(),
+                        targeted_countries: doc.targeted_countries.iter().take(8).cloned().collect(),
+                        industries: doc.industries.iter().take(8).cloned().collect(),
+                        malware_families: doc.malware_families.iter().take(8).cloned().collect(),
+                        attack_ids: doc.attack_ids.iter().take(10).cloned().collect(),
+                        adversary: doc.adversary.clone(),
+                        score: 0.0,
+                    }
+                })
+                .collect();
+            return Ok(RetrieveResponse {
+                results,
+                total_candidates,
+            });
+        }
+
         let mut exact_hits: HashMap<usize, usize> = HashMap::new();
         let mut match_reasons: HashMap<usize, HashSet<&'static str>> = HashMap::new();
+        let mut matched_iocs_map: HashMap<usize, Vec<String>> = HashMap::new();
+        let mut matched_cves_map: HashMap<usize, Vec<String>> = HashMap::new();
+        let mut matched_atks_map: HashMap<usize, Vec<String>> = HashMap::new();
         let mut highlight_terms: Vec<String> = Vec::new();
+        let mut explicit_exact_requested = false;
 
         for ioc in &extracted.exact_iocs {
+            if is_strict_exact_ioc(ioc) {
+                explicit_exact_requested = true;
+            }
             highlight_terms.push(ioc.clone());
             if let Some(doc_ids) = self.exact_iocs.get(ioc) {
                 for &doc_id in doc_ids {
@@ -338,10 +428,12 @@ impl SearchIndex {
                         .entry(doc_id)
                         .or_default()
                         .insert("exact_ioc");
+                    push_unique(&mut matched_iocs_map.entry(doc_id).or_default(), ioc);
                 }
             }
         }
         for cve in &extracted.exact_cves {
+            explicit_exact_requested = true;
             highlight_terms.push(cve.clone());
             if let Some(doc_ids) = self.exact_cves.get(cve) {
                 for &doc_id in doc_ids {
@@ -350,10 +442,15 @@ impl SearchIndex {
                         .entry(doc_id)
                         .or_default()
                         .insert("exact_cve");
+                    push_unique(
+                        &mut matched_cves_map.entry(doc_id).or_default(),
+                        &cve.to_ascii_uppercase(),
+                    );
                 }
             }
         }
         for atk in &extracted.exact_attack_ids {
+            explicit_exact_requested = true;
             highlight_terms.push(atk.clone());
             if let Some(doc_ids) = self.exact_attack_ids.get(atk) {
                 for &doc_id in doc_ids {
@@ -362,8 +459,21 @@ impl SearchIndex {
                         .entry(doc_id)
                         .or_default()
                         .insert("exact_attack_id");
+                    push_unique(
+                        &mut matched_atks_map.entry(doc_id).or_default(),
+                        &atk.to_ascii_uppercase(),
+                    );
                 }
             }
+        }
+
+        // Exact-entity abstention gate: when an explicit CVE, ATT&CK ID, IP, URL, or hex hash is
+        // requested and zero pulses match it, do not leak unrelated BM25 matches to the LLM.
+        if explicit_exact_requested && exact_hits.is_empty() {
+            return Ok(RetrieveResponse {
+                results: Vec::new(),
+                total_candidates: 0,
+            });
         }
 
         let mut bm25_scores: HashMap<usize, f64> = HashMap::new();
@@ -461,6 +571,14 @@ impl SearchIndex {
         ranked.sort_by(|a, b| {
             let a_has_exact = a.1 > 0;
             let b_has_exact = b.1 > 0;
+            if sort_recent {
+                return b_has_exact
+                    .cmp(&a_has_exact)
+                    .then_with(|| self.docs[b.0].modified_epoch.cmp(&self.docs[a.0].modified_epoch))
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| b.2.total_cmp(&a.2))
+                    .then_with(|| self.docs[a.0].id.cmp(&self.docs[b.0].id));
+            }
             b_has_exact
                 .cmp(&a_has_exact)
                 .then_with(|| b.1.cmp(&a.1))
@@ -484,9 +602,15 @@ impl SearchIndex {
                 modified: doc.modified_iso.clone(),
                 snippet: build_snippet(&doc.description, &highlight_terms, MAX_SNIPPET_CHARS),
                 matched_on: matched,
+                matched_iocs: matched_iocs_map.remove(&doc_id).unwrap_or_default(),
+                matched_cves: matched_cves_map.remove(&doc_id).unwrap_or_default(),
+                matched_attack_ids: matched_atks_map.remove(&doc_id).unwrap_or_default(),
                 tags: doc.tags.iter().take(8).cloned().collect(),
                 targeted_countries: doc.targeted_countries.iter().take(8).cloned().collect(),
                 industries: doc.industries.iter().take(8).cloned().collect(),
+                malware_families: doc.malware_families.iter().take(8).cloned().collect(),
+                attack_ids: doc.attack_ids.iter().take(10).cloned().collect(),
+                adversary: doc.adversary.clone(),
                 score: (ex as f64) * 1000.0 + bm25,
             });
         }
@@ -502,6 +626,22 @@ fn bm25_idf(num_docs: usize, df: usize) -> f64 {
     let n = num_docs as f64;
     let d = df as f64;
     (((n - d + 0.5) / (d + 0.5)) + 1.0).ln()
+}
+
+fn push_unique(list: &mut Vec<String>, val: &str) {
+    if list.len() < 8 && !list.iter().any(|existing| existing == val) {
+        list.push(val.to_string());
+    }
+}
+
+fn is_strict_exact_ioc(ioc: &str) -> bool {
+    if ioc.starts_with("http://") || ioc.starts_with("https://") {
+        return true;
+    }
+    if ioc.parse::<std::net::Ipv4Addr>().is_ok() || (ioc.contains(':') && ioc.parse::<std::net::Ipv6Addr>().is_ok()) {
+        return true;
+    }
+    matches!(ioc.len(), 32 | 40 | 64) && ioc.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn bm25_tf_norm(tf: u32, doc_len: u32, avg_len: f64) -> f64 {
@@ -720,7 +860,9 @@ mod tests {
             tags: vec![],
             targeted_countries: vec![],
             industries: vec![],
+            malware_families: vec![],
             attack_ids: vec![],
+            adversary: String::new(),
             modified_epoch: 1_700_000_000,
             modified_iso: "2023-11-14T22:13:20Z".to_string(),
             indicators: vec![],
@@ -750,6 +892,7 @@ mod tests {
                 industry: String::new(),
                 modified_from: String::new(),
                 modified_to: String::new(),
+                sort_by: String::new(),
             })
             .expect("search succeeds");
 
@@ -775,6 +918,7 @@ mod tests {
                 industry: String::new(),
                 modified_from: String::new(),
                 modified_to: String::new(),
+                sort_by: String::new(),
             })
             .expect("search succeeds");
 
@@ -805,6 +949,7 @@ mod tests {
                 industry: String::new(),
                 modified_from: String::new(),
                 modified_to: String::new(),
+                sort_by: String::new(),
             })
             .expect("search succeeds");
 
@@ -827,6 +972,7 @@ mod tests {
                     industry: String::new(),
                     modified_from: String::new(),
                     modified_to: String::new(),
+                    sort_by: String::new(),
                 })
                 .expect("search succeeds");
             assert!(res.results.is_empty(), "expected empty results for {q:?}");
@@ -839,6 +985,7 @@ mod tests {
                 industry: String::new(),
                 modified_from: String::new(),
                 modified_to: String::new(),
+                sort_by: String::new(),
             })
             .expect("search succeeds");
         assert!(no_match.results.is_empty());
@@ -873,6 +1020,7 @@ mod tests {
                 industry: String::new(),
                 modified_from: String::new(),
                 modified_to: String::new(),
+                sort_by: String::new(),
             })
             .expect("search succeeds");
         assert_eq!(r1.results[0].pulse_id, "ioc-hit");
@@ -886,6 +1034,7 @@ mod tests {
                 industry: String::new(),
                 modified_from: String::new(),
                 modified_to: String::new(),
+                sort_by: String::new(),
             })
             .expect("search succeeds");
         assert_eq!(r2.results[0].pulse_id, "ioc-hit");
@@ -898,6 +1047,7 @@ mod tests {
                 industry: String::new(),
                 modified_from: String::new(),
                 modified_to: String::new(),
+                sort_by: String::new(),
             })
             .expect("search succeeds");
         assert_eq!(r3.results[0].pulse_id, "cve-hit");
@@ -911,6 +1061,7 @@ mod tests {
                 industry: String::new(),
                 modified_from: String::new(),
                 modified_to: String::new(),
+                sort_by: String::new(),
             })
             .expect("search succeeds");
         assert_eq!(r4.results[0].pulse_id, "cve-hit");
@@ -944,10 +1095,105 @@ mod tests {
                 industry: "healthcare".to_string(),
                 modified_from: String::new(),
                 modified_to: String::new(),
+                sort_by: String::new(),
             })
             .expect("search succeeds");
 
         assert_eq!(res.results.len(), 3);
         assert!(res.results.iter().all(|r| r.pulse_id.starts_with("us-health-")));
+    }
+
+    #[test]
+    fn missing_exact_cve_or_ioc_abstains_without_bm25_noise() {
+        let idx = SearchIndex::build(vec![sample_doc(
+            "noise-doc",
+            "CVSS score and official patch release date bulletin",
+            "Covers general vulnerability patching and CVE-2026-11111.",
+        )]);
+
+        let missing_cve = idx
+            .search(&RetrieveRequest {
+                query: "What is the CVSS score and patch release date for CVE-2099-99999?".to_string(),
+                ..RetrieveRequest::default()
+            })
+            .expect("search succeeds");
+        assert!(missing_cve.results.is_empty());
+
+        let missing_ip = idx
+            .search(&RetrieveRequest {
+                query: "Search patch notes for 203.0.113.250".to_string(),
+                ..RetrieveRequest::default()
+            })
+            .expect("search succeeds");
+        assert!(missing_ip.results.is_empty());
+    }
+
+    #[test]
+    fn sort_by_recent_returns_newest_pulses_including_filter_only() {
+        let mut old_doc = sample_doc("old", "Ransomware report", "Old ransomware wave with ransomware details.");
+        old_doc.modified_epoch = 1_650_000_000;
+        old_doc.modified_iso = "2022-04-15T00:00:00Z".to_string();
+
+        let mut new_doc = sample_doc("new", "Security alert", "Brief ransomware mention.");
+        new_doc.modified_epoch = 1_798_675_200;
+        new_doc.modified_iso = "2026-12-31T00:00:00Z".to_string();
+
+        let idx = SearchIndex::build(vec![old_doc, new_doc]);
+
+        let by_recent_topic = idx
+            .search(&RetrieveRequest {
+                query: "ransomware".to_string(),
+                sort_by: "recent".to_string(),
+                ..RetrieveRequest::default()
+            })
+            .expect("search succeeds");
+        assert_eq!(by_recent_topic.results[0].pulse_id, "new");
+
+        let recent_only = idx
+            .search(&RetrieveRequest {
+                query: String::new(),
+                sort_by: "recent".to_string(),
+                ..RetrieveRequest::default()
+            })
+            .expect("search succeeds");
+        assert_eq!(recent_only.results[0].pulse_id, "new");
+    }
+
+    #[test]
+    fn matched_evidence_and_malware_families_are_returned_and_indexed() {
+        let mut d = sample_doc("ev-1", "Edge alert", "Observed intrusion.");
+        d.malware_families = vec!["CobaltStrikeTest".to_string()];
+        d.attack_ids = vec!["T1027".to_string()];
+        d.adversary = "RhysidaGroup".to_string();
+        d.indicators = vec!["149.104.111.71".to_string()];
+
+        let idx = SearchIndex::build(vec![d]);
+
+        let atk_res = idx
+            .search(&RetrieveRequest {
+                query: "T1027".to_string(),
+                ..RetrieveRequest::default()
+            })
+            .expect("search succeeds");
+        assert_eq!(atk_res.results[0].matched_attack_ids, vec!["T1027".to_string()]);
+        assert_eq!(atk_res.results[0].attack_ids, vec!["T1027".to_string()]);
+        assert_eq!(atk_res.results[0].malware_families, vec!["CobaltStrikeTest".to_string()]);
+        assert_eq!(atk_res.results[0].adversary, "RhysidaGroup");
+
+        let ioc_res = idx
+            .search(&RetrieveRequest {
+                query: "149.104.111.71".to_string(),
+                ..RetrieveRequest::default()
+            })
+            .expect("search succeeds");
+        assert_eq!(ioc_res.results[0].matched_iocs, vec!["149.104.111.71".to_string()]);
+
+        let adv_res = idx
+            .search(&RetrieveRequest {
+                query: "RhysidaGroup".to_string(),
+                ..RetrieveRequest::default()
+            })
+            .expect("search succeeds");
+        assert_eq!(adv_res.results[0].pulse_id, "ev-1");
     }
 }

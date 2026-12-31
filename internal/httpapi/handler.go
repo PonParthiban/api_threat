@@ -44,19 +44,20 @@ type Handler struct {
 	svc            services.QueryService
 	analytics      services.AnalyticsQueryService
 	ai             services.AIService
+	collection     services.CollectionStatusProvider
 	aiTimeout      time.Duration
 	allowedAIHosts map[string]struct{}
 }
 
 // NewRouter builds a net/http ServeMux with all read-only Stage 5 API endpoints.
 func NewRouter(svc services.QueryService) http.Handler {
-	return newRouter(svc, nil, nil, 0, nil, nil, false)
+	return newRouter(svc, nil, nil, nil, 0, nil, nil, false)
 }
 
 // NewRouterWithUI builds a net/http ServeMux with Stage 5 API endpoints plus an
 // embedded static UI filesystem (when hasUI is true).
 func NewRouterWithUI(svc services.QueryService, uiFS fs.FS, hasUI bool) http.Handler {
-	return newRouter(svc, nil, nil, 0, nil, uiFS, hasUI)
+	return newRouter(svc, nil, nil, nil, 0, nil, uiFS, hasUI)
 }
 
 // NewRouterWithAnalytics builds a net/http ServeMux including Stage 7 ClickHouse analytics endpoints.
@@ -66,7 +67,7 @@ func NewRouterWithAnalytics(
 	uiFS fs.FS,
 	hasUI bool,
 ) http.Handler {
-	return newRouter(svc, analytics, nil, 0, nil, uiFS, hasUI)
+	return newRouter(svc, analytics, nil, nil, 0, nil, uiFS, hasUI)
 }
 
 // NewRouterWithAnalyticsAndAI builds a net/http ServeMux including analytics and Ask ThreatScope AI endpoints.
@@ -79,13 +80,29 @@ func NewRouterWithAnalyticsAndAI(
 	uiFS fs.FS,
 	hasUI bool,
 ) http.Handler {
-	return newRouter(svc, analytics, ai, aiTimeout, allowedAIHosts, uiFS, hasUI)
+	return newRouter(svc, analytics, ai, nil, aiTimeout, allowedAIHosts, uiFS, hasUI)
+}
+
+// NewRouterWithAnalyticsAIAndCollection builds a net/http ServeMux including analytics,
+// Ask ThreatScope AI, and collector synchronization status endpoints.
+func NewRouterWithAnalyticsAIAndCollection(
+	svc services.QueryService,
+	analytics services.AnalyticsQueryService,
+	ai services.AIService,
+	collection services.CollectionStatusProvider,
+	aiTimeout time.Duration,
+	allowedAIHosts []string,
+	uiFS fs.FS,
+	hasUI bool,
+) http.Handler {
+	return newRouter(svc, analytics, ai, collection, aiTimeout, allowedAIHosts, uiFS, hasUI)
 }
 
 func newRouter(
 	svc services.QueryService,
 	analytics services.AnalyticsQueryService,
 	ai services.AIService,
+	collection services.CollectionStatusProvider,
 	aiTimeout time.Duration,
 	allowedAIHosts []string,
 	uiFS fs.FS,
@@ -109,12 +126,14 @@ func newRouter(
 		svc:            svc,
 		analytics:      analytics,
 		ai:             ai,
+		collection:     collection,
 		aiTimeout:      aiTimeout,
 		allowedAIHosts: allowedSet,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", h.handleHealth)
+	mux.HandleFunc("GET /api/v1/collection/status", h.handleCollectionStatus)
 	mux.HandleFunc("GET /api/v1/pulses", h.handleListPulses)
 	mux.HandleFunc("GET /api/v1/pulses/filters", h.handleGetPulseFilters)
 	mux.HandleFunc("GET /api/v1/pulses/{id}", h.handleGetPulse)
@@ -148,6 +167,7 @@ func newRouter(
 		return a.ThreatCorrelation(r.Context(), days, limit)
 	}))
 	mux.HandleFunc("GET /api/v1/ai/status", h.handleAIStatus)
+	mux.HandleFunc("GET /api/v1/ai/traces/{id}", h.handleGetAITrace)
 	mux.HandleFunc("POST /api/v1/ai/search-filters", h.handleAISearchFilters)
 	mux.HandleFunc("POST /api/v1/ai/explain-pulse", h.handleAIExplainPulse)
 	mux.HandleFunc("POST /api/v1/ai/ask", h.handleAIAsk)
@@ -209,6 +229,30 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Status:   "ok",
 		Database: "ok",
 	})
+}
+
+func (h *Handler) handleCollectionStatus(w http.ResponseWriter, r *http.Request) {
+	if err := rejectAllQueryParams(r.URL.Query()); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if h.collection == nil {
+		writeJSON(w, http.StatusOK, models.CollectionStatusResponse{
+			Source:  repository.DefaultCheckpointSource,
+			Enabled: false,
+			Running: false,
+			Status:  "disabled",
+		})
+		return
+	}
+
+	status, err := h.collection.GetCollectionStatus(r.Context())
+	if err != nil {
+		log.Printf("Collection status query failed: %v", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load collection status")
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
 }
 
 func (h *Handler) handleListPulses(w http.ResponseWriter, r *http.Request) {
@@ -406,10 +450,10 @@ func (h *Handler) writeServiceError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusServiceUnavailable, "ai_unavailable", "local Ollama assistant is unavailable")
 	case errors.Is(err, clients.ErrOllamaTimeout):
 		log.Printf("AI request timed out: %v", err)
-		writeError(w, http.StatusGatewayTimeout, "ai_timeout", "local Ollama request timed out")
+		writeError(w, http.StatusGatewayTimeout, "ai_timeout", "AI provider request timed out")
 	case errors.Is(err, clients.ErrOllamaBadResponse):
 		log.Printf("AI bad response: %v", err)
-		writeError(w, http.StatusBadGateway, "ai_bad_response", "local Ollama returned an invalid structured response")
+		writeError(w, http.StatusBadGateway, "ai_bad_response", "AI provider returned an invalid structured response")
 	case errors.Is(err, context.Canceled):
 		return
 	case errors.Is(err, services.ErrAnalyticsUnavailable):
@@ -439,6 +483,29 @@ func (h *Handler) handleAIStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, h.ai.Status())
+}
+
+func (h *Handler) handleGetAITrace(w http.ResponseWriter, r *http.Request) {
+	if err := rejectAllQueryParams(r.URL.Query()); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "trace id is required")
+		return
+	}
+	cache, ok := h.ai.(services.TraceCacheProvider)
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "trace not found")
+		return
+	}
+	trace, found := cache.GetCachedTrace(id)
+	if !found {
+		writeError(w, http.StatusNotFound, "not_found", "trace not found or expired")
+		return
+	}
+	writeJSON(w, http.StatusOK, trace)
 }
 
 func (h *Handler) handleAISearchFilters(w http.ResponseWriter, r *http.Request) {
@@ -504,7 +571,7 @@ func (h *Handler) prepareAIPOST(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	if h.ai == nil {
-		writeError(w, http.StatusServiceUnavailable, "ai_unavailable", "local Ollama assistant is unavailable")
+		writeError(w, http.StatusServiceUnavailable, "ai_unavailable", "AI assistant is unavailable")
 		return false
 	}
 	// Extend the HTTP write deadline for this AI request so long Ollama inference

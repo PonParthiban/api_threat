@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import {
   fetchCVETrends,
+  fetchCollectionStatus,
   fetchHealth,
   fetchIndicatorTypes,
   fetchIOCActivity,
@@ -53,7 +54,11 @@ import {
   summarizeBadges,
 } from "./pulseFilters.js";
 import { computeAnalyticsKPIs, formatWindowLabel } from "./analyticsHelpers.js";
-import { formatTimestamp, tlpBadgeClass } from "./pulseDetailHelpers.js";
+import {
+  formatTimestamp,
+  formatTimestampWithRelative,
+  tlpBadgeClass,
+} from "./pulseDetailHelpers.js";
 import { Sidebar } from "./components/Sidebar.jsx";
 import { Topbar } from "./components/Topbar.jsx";
 import { AskPanel } from "./components/AskPanel.jsx";
@@ -81,6 +86,33 @@ import {
 } from "./components/Skeletons.jsx";
 
 const THEME_STORAGE_KEY = "threatscope-theme";
+
+function PulseTimestampStack({ pulse }) {
+  const pub = formatTimestampWithRelative(pulse?.created);
+  const mod = formatTimestampWithRelative(pulse?.modified);
+  const col = formatTimestampWithRelative(pulse?.collected_at);
+  return (
+    <div className="ts-timestamp-stack">
+      <div className="ts-timestamp-line">
+        <span className="ts-timestamp-key">Published on</span>
+        <span className="ts-mono">{pub.absolute}</span>
+        {pub.relative && <span className="ts-timestamp-rel">({pub.relative})</span>}
+      </div>
+      <div className="ts-timestamp-line">
+        <span className="ts-timestamp-key">Last updated</span>
+        <span className="ts-mono">{mod.absolute}</span>
+        {mod.relative && <span className="ts-timestamp-rel">({mod.relative})</span>}
+      </div>
+      <div className="ts-timestamp-line">
+        <span className="ts-timestamp-key">Collected on</span>
+        <span className="ts-mono">{pulse?.collected_at ? col.absolute : "Not recorded"}</span>
+        {pulse?.collected_at && col.relative && (
+          <span className="ts-timestamp-rel">({col.relative})</span>
+        )}
+      </div>
+    </div>
+  );
+}
 
 function loadInitialTheme() {
   try {
@@ -472,6 +504,35 @@ function PulseListView({
   }, []);
 
   useEffect(() => {
+    let activeController = null;
+    const loadSyncStatus = () => {
+      if (activeController) {
+        activeController.abort();
+      }
+      const controller = new AbortController();
+      activeController = controller;
+      fetchCollectionStatus(controller.signal)
+        .then((data) => {
+          setSyncStatus(data);
+        })
+        .catch((err) => {
+          if (err.name === "AbortError") return;
+          setSyncStatus({
+            status: "error",
+            last_error: err.message || "Unable to load collection status",
+          });
+        });
+    };
+
+    loadSyncStatus();
+    const timer = window.setInterval(loadSyncStatus, 30000);
+    return () => {
+      window.clearInterval(timer);
+      if (activeController) activeController.abort();
+    };
+  }, []);
+
+  useEffect(() => {
     const controller = new AbortController();
     setState((prev) => ({ ...prev, loading: true, error: "" }));
 
@@ -813,7 +874,7 @@ function PulseListView({
                     <th scope="col">Author</th>
                     <th scope="col">TLP</th>
                     <th scope="col">Active Indicators</th>
-                    <th scope="col">Modified</th>
+                    <th scope="col">Timestamps (IST)</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -858,7 +919,9 @@ function PulseListView({
                             </span>
                           </td>
                           <td className="ts-mono">{pulse.indicator_count}</td>
-                          <td className="ts-mono">{formatTimestamp(pulse.modified)}</td>
+                          <td className="ts-col-timestamps">
+                            <PulseTimestampStack pulse={pulse} />
+                          </td>
                         </tr>
 
                         {isRelatedOpen && (
@@ -1152,7 +1215,22 @@ function PulseDetailView({
                 {Number(pulse.indicator_count || 0).toLocaleString()} active IOCs
               </span>
               <span className="ts-stat-pill ts-mono">
-                Modified: {formatTimestamp(pulse.modified)}
+                Published on: {formatTimestamp(pulse.created)}
+                {formatTimestampWithRelative(pulse.created).relative
+                  ? ` (${formatTimestampWithRelative(pulse.created).relative})`
+                  : ""}
+              </span>
+              <span className="ts-stat-pill ts-mono">
+                Last updated: {formatTimestamp(pulse.modified)}
+                {formatTimestampWithRelative(pulse.modified).relative
+                  ? ` (${formatTimestampWithRelative(pulse.modified).relative})`
+                  : ""}
+              </span>
+              <span className="ts-stat-pill ts-mono">
+                Collected on: {pulse.collected_at ? formatTimestamp(pulse.collected_at) : "Not recorded"}
+                {pulse.collected_at && formatTimestampWithRelative(pulse.collected_at).relative
+                  ? ` (${formatTimestampWithRelative(pulse.collected_at).relative})`
+                  : ""}
               </span>
             </div>
 
@@ -1383,7 +1461,7 @@ function IndicatorSearchView({
                     <th scope="col">Active</th>
                     <th scope="col">Pulse</th>
                     <th scope="col">TLP</th>
-                    <th scope="col">Modified</th>
+                    <th scope="col">Timestamps (IST)</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1410,7 +1488,9 @@ function IndicatorSearchView({
                           {match.pulse.tlp || "none"}
                         </span>
                       </td>
-                      <td className="ts-mono">{formatTimestamp(match.pulse.modified)}</td>
+                      <td className="ts-col-timestamps">
+                        <PulseTimestampStack pulse={match.pulse} />
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -1658,6 +1738,7 @@ export default function App() {
   const [analyticsReloadNonce, setAnalyticsReloadNonce] = useState(0);
 
   const [health, setHealth] = useState({ status: "checking", label: "Checking DB..." });
+  const [syncStatus, setSyncStatus] = useState(null);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -1683,6 +1764,35 @@ export default function App() {
         setHealth({ status: "down", label: "API Unreachable" });
       });
     return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    let activeController = null;
+    const loadSyncStatus = () => {
+      if (activeController) {
+        activeController.abort();
+      }
+      const controller = new AbortController();
+      activeController = controller;
+      fetchCollectionStatus(controller.signal)
+        .then((data) => {
+          setSyncStatus(data);
+        })
+        .catch((err) => {
+          if (err.name === "AbortError") return;
+          setSyncStatus({
+            status: "error",
+            last_error: err.message || "Unable to load collection status",
+          });
+        });
+    };
+
+    loadSyncStatus();
+    const timer = window.setInterval(loadSyncStatus, 30000);
+    return () => {
+      window.clearInterval(timer);
+      if (activeController) activeController.abort();
+    };
   }, []);
 
   const pageMeta =
@@ -1804,6 +1914,7 @@ export default function App() {
         activeTab={activeNavTab}
         onNavigate={(tab) => setScreen(tab)}
         health={health}
+        syncStatus={syncStatus}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />

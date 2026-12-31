@@ -250,6 +250,7 @@ async fn benchmark_20_real_questions() {
                 industry: tc.industry.to_string(),
                 modified_from: tc.modified_from.to_string(),
                 modified_to: tc.modified_to.to_string(),
+                sort_by: String::new(),
             })
             .expect("valid benchmark query");
 

@@ -472,3 +472,41 @@ func TestLoadOllamaConfig_CloudProvidersNVIDIAAndMoonshot(t *testing.T) {
 		t.Fatal("expected error for NVIDIA_BASE_URL with embedded userinfo")
 	}
 }
+
+func TestLoadAutoCollectConfig(t *testing.T) {
+	if DefaultCollectionInterval != 30*time.Minute {
+		t.Fatalf("expected default collection interval 30m, got %s", DefaultCollectionInterval)
+	}
+
+	t.Setenv("OTX_API_KEY", "")
+	t.Setenv("AUTO_COLLECT_ENABLED", "")
+	t.Setenv("COLLECTION_INTERVAL", "")
+	if _, enabled, err := LoadAutoCollectConfig(); err != nil || enabled {
+		t.Fatalf("expected disabled without error when OTX_API_KEY empty, got enabled=%t err=%v", enabled, err)
+	}
+
+	t.Setenv("OTX_API_KEY", "test-key")
+	cfg, enabled, err := LoadAutoCollectConfig()
+	if err != nil || !enabled {
+		t.Fatalf("expected enabled with defaults when OTX_API_KEY set, got enabled=%t err=%v", enabled, err)
+	}
+	if cfg.CollectionInterval != 30*time.Minute {
+		t.Fatalf("expected 30m interval, got %s", cfg.CollectionInterval)
+	}
+
+	t.Setenv("COLLECTION_INTERVAL", "0s")
+	if _, enabled, err := LoadAutoCollectConfig(); err != nil || enabled {
+		t.Fatalf("expected disabled when COLLECTION_INTERVAL=0s, got enabled=%t err=%v", enabled, err)
+	}
+
+	t.Setenv("COLLECTION_INTERVAL", "15m")
+	t.Setenv("AUTO_COLLECT_ENABLED", "false")
+	if _, enabled, err := LoadAutoCollectConfig(); err != nil || enabled {
+		t.Fatalf("expected disabled when AUTO_COLLECT_ENABLED=false, got enabled=%t err=%v", enabled, err)
+	}
+
+	t.Setenv("AUTO_COLLECT_ENABLED", "not-a-bool")
+	if _, _, err := LoadAutoCollectConfig(); err == nil {
+		t.Fatal("expected error for invalid AUTO_COLLECT_ENABLED")
+	}
+}

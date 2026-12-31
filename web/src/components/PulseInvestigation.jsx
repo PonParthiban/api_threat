@@ -14,8 +14,22 @@ import {
   formatTimelinePrecisionLabel,
   formatTimestamp,
   formatTimestampSourceLabel,
+  formatTimestampWithRelative,
   tlpBadgeClass,
 } from "../pulseDetailHelpers.js";
+
+function TimestampValue({ value, emptyText = "—" }) {
+  if (!value) {
+    return <span className="ts-meta-value ts-mono">{emptyText}</span>;
+  }
+  const { absolute, relative } = formatTimestampWithRelative(value);
+  return (
+    <div className="ts-timestamp-detail">
+      <span className="ts-meta-value ts-mono">{absolute}</span>
+      {relative && <span className="ts-timestamp-rel">{relative}</span>}
+    </div>
+  );
+}
 import { TableSkeleton } from "./Skeletons.jsx";
 
 function MetadataBadgeList({ label, items, mono = false }) {
@@ -72,12 +86,16 @@ export function InvestigationOverviewTab({ pulse }) {
             </div>
           </div>
           <div>
-            <div className="ts-meta-label">Created</div>
-            <div className="ts-meta-value ts-mono">{formatTimestamp(pulse.created)}</div>
+            <div className="ts-meta-label">Published on</div>
+            <TimestampValue value={pulse.created} />
           </div>
           <div>
-            <div className="ts-meta-label">Modified</div>
-            <div className="ts-meta-value ts-mono">{formatTimestamp(pulse.modified)}</div>
+            <div className="ts-meta-label">Last updated</div>
+            <TimestampValue value={pulse.modified} />
+          </div>
+          <div>
+            <div className="ts-meta-label">Collected on</div>
+            <TimestampValue value={pulse.collected_at} emptyText="Not recorded" />
           </div>
           <div>
             <div className="ts-meta-label">Feed Origin</div>
@@ -554,32 +572,24 @@ export function TimelineTab({ timelineState }) {
         <div className="ts-inv-timeline-stack">
           <div className="ts-meta-grid">
             <div>
-              <div className="ts-meta-label">Pulse Created</div>
-              <div className="ts-meta-value ts-mono">
-                {tl.pulse_created ? formatTimestamp(tl.pulse_created) : "Missing / unavailable"}
-              </div>
+              <div className="ts-meta-label">Published on</div>
+              <TimestampValue value={tl.pulse_created} emptyText="Missing / unavailable" />
+            </div>
+            <div>
+              <div className="ts-meta-label">Last updated</div>
+              <TimestampValue value={tl.pulse_modified} emptyText="Missing / unavailable" />
+            </div>
+            <div>
+              <div className="ts-meta-label">Collected on</div>
+              <TimestampValue value={tl.pulse_collected} emptyText="Not recorded" />
             </div>
             <div>
               <div className="ts-meta-label">First Indicator</div>
-              <div className="ts-meta-value ts-mono">
-                {tl.first_indicator_at
-                  ? formatTimestamp(tl.first_indicator_at)
-                  : "Unavailable"}
-              </div>
+              <TimestampValue value={tl.first_indicator_at} emptyText="Unavailable" />
             </div>
             <div>
               <div className="ts-meta-label">Last Indicator</div>
-              <div className="ts-meta-value ts-mono">
-                {tl.last_indicator_at
-                  ? formatTimestamp(tl.last_indicator_at)
-                  : "Unavailable"}
-              </div>
-            </div>
-            <div>
-              <div className="ts-meta-label">Pulse Modified</div>
-              <div className="ts-meta-value ts-mono">
-                {tl.pulse_modified ? formatTimestamp(tl.pulse_modified) : "Missing / unavailable"}
-              </div>
+              <TimestampValue value={tl.last_indicator_at} emptyText="Unavailable" />
             </div>
           </div>
 
@@ -614,7 +624,11 @@ export function TimelineTab({ timelineState }) {
                       <span className="ts-tactic-tech-badge">
                         {formatTimelinePrecisionLabel(ev.precision)}
                       </span>
-                      <span className="ts-stat-pill ts-mono">{ev.timestamp_label}</span>
+                      <span className="ts-stat-pill ts-mono">
+                        {ev.precision === "day_bucket"
+                          ? ev.timestamp_label
+                          : formatTimestamp(ev.timestamp || ev.timestamp_label)}
+                      </span>
                     </div>
                   </div>
                   <p className="ts-chronological-detail">{ev.detail}</p>

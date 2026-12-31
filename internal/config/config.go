@@ -20,7 +20,8 @@ const (
 	MinPageLimit                      = 1
 	MaxPageLimit                      = 100
 	DefaultMaxPages                   = 0
-	DefaultCollectionInterval         = time.Duration(0)
+	DefaultCollectionInterval         = 30 * time.Minute
+	DefaultAutoCollectEnabled         = true
 	DefaultRunTimeout                 = 10 * time.Minute
 	DefaultInitialRunTimeout          = 30 * time.Minute
 	DefaultCheckpointOverlap          = 5 * time.Minute
@@ -59,9 +60,12 @@ const (
 	DefaultOllamaTimeout   = 120 * time.Second
 	MaxOllamaTimeout       = 5 * time.Minute
 	DefaultOllamaKeepAlive = "10m"
-	DefaultOllamaNumCtx    = 4096
-	MinOllamaNumCtx        = 2048
-	MaxOllamaNumCtx        = 32768
+	DefaultOllamaNumCtx     = 4096
+	MinOllamaNumCtx         = 2048
+	MaxOllamaNumCtx         = 32768
+	DefaultOllamaNumPredict = 512
+	MinOllamaNumPredict     = 64
+	MaxOllamaNumPredict     = 4096
 
 	DefaultMoonshotBaseURL = "https://api.moonshot.ai/v1"
 	DefaultMoonshotModel   = "kimi-k2-0711-preview"
@@ -270,6 +274,7 @@ type OllamaConfig struct {
 	Timeout      time.Duration
 	KeepAlive    string
 	NumCtx       int
+	NumPredict   int
 	AllowedHosts []string
 	Moonshot     CloudAIProviderConfig
 	NVIDIA       CloudAIProviderConfig
@@ -287,6 +292,7 @@ func LoadOllamaConfig(listenAddr string) (OllamaConfig, error) {
 		Timeout:      DefaultOllamaTimeout,
 		KeepAlive:    DefaultOllamaKeepAlive,
 		NumCtx:       DefaultOllamaNumCtx,
+		NumPredict:   DefaultOllamaNumPredict,
 		AllowedHosts: DeriveAllowedAIHosts(listenAddr, os.Getenv("AI_ALLOWED_HOSTS")),
 	}
 
@@ -332,6 +338,9 @@ func LoadOllamaConfig(listenAddr string) (OllamaConfig, error) {
 	}
 
 	if cfg.NumCtx, err = parseIntRangeEnv("OLLAMA_NUM_CTX", cfg.NumCtx, MinOllamaNumCtx, MaxOllamaNumCtx); err != nil {
+		return OllamaConfig{}, err
+	}
+	if cfg.NumPredict, err = parseIntRangeEnv("OLLAMA_NUM_PREDICT", cfg.NumPredict, MinOllamaNumPredict, MaxOllamaNumPredict); err != nil {
 		return OllamaConfig{}, err
 	}
 
@@ -701,6 +710,35 @@ func Load() (Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// LoadAutoCollectConfig loads optional embedded background collector configuration for cmd/server.
+// It keeps Enabled=false (without returning an error) when OTX_API_KEY is unset,
+// AUTO_COLLECT_ENABLED=false, or COLLECTION_INTERVAL=0.
+func LoadAutoCollectConfig() (Config, bool, error) {
+	if err := godotenv.Load(); err != nil {
+		log.Println(".env file not found, checking system environment")
+	}
+
+	autoEnabled, err := parseBoolEnv("AUTO_COLLECT_ENABLED", DefaultAutoCollectEnabled)
+	if err != nil {
+		return Config{}, false, err
+	}
+	if !autoEnabled {
+		return Config{}, false, nil
+	}
+	if strings.TrimSpace(os.Getenv("OTX_API_KEY")) == "" {
+		return Config{}, false, nil
+	}
+
+	cfg, err := Load()
+	if err != nil {
+		return Config{}, false, err
+	}
+	if cfg.CollectionInterval <= 0 {
+		return cfg, false, nil
+	}
+	return cfg, true, nil
 }
 
 func LoadAPIKey() string {

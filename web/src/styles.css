@@ -3149,3 +3149,69 @@ body {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+.ts-sync-pill {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+
+.ts-sync-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ts-sync-meta {
+  font-size: 10px;
+  color: var(--text-secondary);
+  line-height: 1.25;
+}
+
+.ts-col-timestamps {
+  min-width: 245px;
+  white-space: nowrap;
+}
+
+.ts-timestamp-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ts-timestamp-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 5px;
+  font-size: 11px;
+  line-height: 1.3;
+}
+
+.ts-timestamp-key {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  min-width: 72px;
+}
+
+.ts-timestamp-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ts-timestamp-rel {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+@keyframes ts-spin-anim {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.ts-spin {
+  animation: ts-spin-anim 1s linear infinite;
+}

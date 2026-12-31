@@ -32,6 +32,7 @@ type RetrievalQueryRequest struct {
 	Industry     string `json:"industry,omitempty"`
 	ModifiedFrom string `json:"modified_from,omitempty"`
 	ModifiedTo   string `json:"modified_to,omitempty"`
+	SortBy       string `json:"sort_by,omitempty"`
 }
 
 // RetrievedPulse represents one short pulse summary returned by the Rust BM25/IOC retriever.
@@ -41,9 +42,15 @@ type RetrievedPulse struct {
 	Modified          string   `json:"modified"`
 	Snippet           string   `json:"snippet"`
 	MatchedOn         []string `json:"matched_on"`
+	MatchedIOCs       []string `json:"matched_iocs,omitempty"`
+	MatchedCVEs       []string `json:"matched_cves,omitempty"`
+	MatchedAttackIDs  []string `json:"matched_attack_ids,omitempty"`
 	Tags              []string `json:"tags"`
 	TargetedCountries []string `json:"targeted_countries"`
 	Industries        []string `json:"industries"`
+	MalwareFamilies   []string `json:"malware_families,omitempty"`
+	AttackIDs         []string `json:"attack_ids,omitempty"`
+	Adversary         string   `json:"adversary,omitempty"`
 	Score             float64  `json:"score"`
 }
 

@@ -1,5 +1,6 @@
-import { BarChart3, Crosshair, Database, ShieldAlert, X } from "lucide-react";
+import { BarChart3, Crosshair, Database, RefreshCw, ShieldAlert, X } from "lucide-react";
 import { ThreatScopeLogo } from "./ThreatScopeLogo.jsx";
+import { formatSyncStatusSummary } from "../pulseDetailHelpers.js";
 
 const NAV_ITEMS = [
   { id: "pulses", label: "Pulses", icon: ShieldAlert },
@@ -11,6 +12,7 @@ export function Sidebar({
   activeTab,
   onNavigate,
   health,
+  syncStatus,
   mobileOpen,
   onCloseMobile,
 }) {
@@ -27,6 +29,20 @@ export function Sidebar({
       : health.status === "down"
         ? "ts-health-pill ts-health-err"
         : "ts-health-pill ts-health-warn";
+
+  const syncSummary = formatSyncStatusSummary(syncStatus);
+  const syncDotClass =
+    syncSummary.tone === "ok"
+      ? "ts-status-dot ts-dot-ok"
+      : syncSummary.tone === "err"
+        ? "ts-status-dot ts-dot-err"
+        : "ts-status-dot ts-dot-warn";
+  const syncToneClass =
+    syncSummary.tone === "ok"
+      ? "ts-health-pill ts-sync-pill ts-health-ok"
+      : syncSummary.tone === "err"
+        ? "ts-health-pill ts-sync-pill ts-health-err"
+        : "ts-health-pill ts-sync-pill ts-health-warn";
 
   return (
     <>
@@ -89,6 +105,25 @@ export function Sidebar({
           <div className={statusToneClass} role="status" aria-live="polite">
             <span className={dotClass} aria-hidden="true" />
             <span className="ts-health-label">{health.label}</span>
+          </div>
+
+          <div
+            className={syncToneClass}
+            role="status"
+            aria-live="polite"
+            title={syncSummary.error || syncSummary.detail || syncSummary.label}
+          >
+            <div className="ts-sync-head">
+              {syncStatus?.running ? (
+                <RefreshCw size={12} className="ts-spin" aria-hidden="true" />
+              ) : (
+                <span className={syncDotClass} aria-hidden="true" />
+              )}
+              <span className="ts-health-label">{syncSummary.label}</span>
+            </div>
+            {syncSummary.detail && (
+              <span className="ts-sync-meta">{syncSummary.detail}</span>
+            )}
           </div>
 
           <div className="ts-source-note">

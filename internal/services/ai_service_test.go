@@ -451,7 +451,7 @@ func TestMultiProviderAIService_NVIDIAMoonshotRoutingLoggingAndGuards(t *testing
 		t.Fatalf("expected moonshot execution, got resp=%+v calls=%d", explainResp, moonshotCalls)
 	}
 
-	// Concurrent NVIDIA Ask blocks local Ollama with ErrAIBusy (shared single-flight guard).
+	// Per-provider concurrency: active NVIDIA request must NOT block local Ollama.
 	askDone := make(chan models.AIAskResponse, 1)
 	askErrCh := make(chan error, 1)
 	go func() {
@@ -464,8 +464,8 @@ func TestMultiProviderAIService_NVIDIAMoonshotRoutingLoggingAndGuards(t *testing
 	}()
 	<-nvidiaStarted
 
-	if _, busyErr := svc.ExplainPulseWithProvider(context.Background(), "pulse-nvidia", AIProviderOllama); !errors.Is(busyErr, ErrAIBusy) {
-		t.Fatalf("expected ErrAIBusy while NVIDIA request is active, got %v", busyErr)
+	if _, ollamaErr := svc.ExplainPulseWithProvider(context.Background(), "pulse-nvidia", AIProviderOllama); ollamaErr != nil {
+		t.Fatalf("expected local Ollama to run independently while NVIDIA is active, got %v", ollamaErr)
 	}
 
 	close(blockNVIDIA)
@@ -477,10 +477,6 @@ func TestMultiProviderAIService_NVIDIAMoonshotRoutingLoggingAndGuards(t *testing
 		t.Fatalf("unexpected NVIDIA Ask citation validation/provider result: %+v", askResp)
 	}
 
-	// Ollama explain does not emit cloud provider log.
-	if _, err := svc.ExplainPulseWithProvider(context.Background(), "pulse-nvidia", AIProviderOllama); err != nil {
-		t.Fatalf("ExplainPulseWithProvider ollama failed: %v", err)
-	}
 	if ollamaCalls != 1 {
 		t.Fatalf("expected 1 ollama call, got %d", ollamaCalls)
 	}
@@ -661,13 +657,13 @@ func TestAskQuestion_CountOverrideLookupCitationsAndMixedFallback(t *testing.T) 
 		4096,
 	)
 
-	// 1. Count question: ClickHouse returns 1337, mock LLM tries 9999 -> Go overrides with deterministic sentence preserving 1337.
+	// 1. Count question: ClickHouse returns 1337 directly (0 LLM calls, no phrasing risk).
 	countResp, err := svc.AskQuestion(context.Background(), models.AIAskRequest{Question: "How many pulses in the last 30 days?"})
 	if err != nil {
 		t.Fatalf("count AskQuestion failed: %v", err)
 	}
-	if !sawDeceptiveNumberAttempt {
-		t.Fatal("expected phrasing call to attempt altering 1337 -> 9999")
+	if sawDeceptiveNumberAttempt {
+		t.Fatal("expected analytics path to answer directly without invoking LLM phrasing")
 	}
 	if retrievalCalls != 0 {
 		t.Fatalf("expected 0 retrieval calls for count_or_rank, got %d", retrievalCalls)
@@ -676,18 +672,18 @@ func TestAskQuestion_CountOverrideLookupCitationsAndMixedFallback(t *testing.T) 
 		t.Fatalf("expected path=analytics and AnalyticsTotal=1337, got path=%q total=%d", countResp.Path, countResp.AnalyticsTotal)
 	}
 	if strings.Contains(countResp.Answer, "9999") || !strings.Contains(countResp.Answer, "1337") {
-		t.Fatalf("expected deterministic fallback to preserve 1337 and reject 9999, got: %q", countResp.Answer)
+		t.Fatalf("expected deterministic analytics response preserving 1337, got: %q", countResp.Answer)
 	}
 	if countResp.AIGenerated {
-		t.Fatalf("expected AIGenerated=false when Go overrides altered LLM count, got %+v", countResp)
+		t.Fatalf("expected AIGenerated=false for direct deterministic ClickHouse response, got %+v", countResp)
 	}
 
-	// 2. Ranking question: faithful phrasing accepted alongside exact ClickHouse items (even with digits in "APT29Loader").
+	// 2. Ranking question: exact ClickHouse items returned directly without LLM rephrasing.
 	rankResp, err := svc.AskQuestion(context.Background(), models.AIAskRequest{Question: "What are the top malware families over 30 days?"})
 	if err != nil {
 		t.Fatalf("ranking AskQuestion failed: %v", err)
 	}
-	if rankResp.Path != "analytics" || !rankResp.AIGenerated || len(rankResp.AnalyticsItems) != 2 || rankResp.AnalyticsItems[0].Count != 42 {
+	if rankResp.Path != "analytics" || rankResp.AIGenerated || len(rankResp.AnalyticsItems) != 2 || rankResp.AnalyticsItems[0].Count != 42 {
 		t.Fatalf("unexpected ranking Ask response: %+v", rankResp)
 	}
 
@@ -906,11 +902,11 @@ func TestAskQuestion_TracePathsAndDefaultDisabled(t *testing.T) {
 	if anaResp.Trace.Retrieval != nil {
 		t.Fatalf("did not expect Retrieval trace section on analytics path: %+v", anaResp.Trace.Retrieval)
 	}
-	if anaResp.Trace.Analytics.QueryMethod != "ClickHouse.PulsesOverTime" || anaResp.Trace.Analytics.TotalResult != 215 || anaResp.Trace.Analytics.DeterministicFallbackUsed {
+	if anaResp.Trace.Analytics.QueryMethod != "ClickHouse.PulsesOverTime" || anaResp.Trace.Analytics.TotalResult != 215 || !anaResp.Trace.Analytics.DeterministicFallbackUsed {
 		t.Fatalf("unexpected analytics trace: %+v", anaResp.Trace.Analytics)
 	}
-	if anaResp.Trace.LLMCallCount != 1 || len(anaResp.Trace.LLMCalls) != 1 || anaResp.Trace.LLMCalls[0].Operation != "analytics_phrasing" || !strings.Contains(anaResp.Trace.LLMCalls[0].ContextPayload, "<analytics_numbers>") {
-		t.Fatalf("unexpected analytics LLMCalls: %+v", anaResp.Trace.LLMCalls)
+	if anaResp.Trace.LLMCallCount != 0 || len(anaResp.Trace.LLMCalls) != 0 {
+		t.Fatalf("expected 0 LLM calls on direct deterministic analytics path, got %+v", anaResp.Trace.LLMCalls)
 	}
 
 	// 3. Mixed path with include_trace=true

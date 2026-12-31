@@ -42,9 +42,16 @@ type PostgresPulseQueryRepository struct {
 	db DBQuerier
 }
 
+// PulseCounter is an optional extension implemented by repositories that support
+// lightweight exact pulse counting without fetching pulse rows or joining indicators.
+type PulseCounter interface {
+	CountPulses(ctx context.Context, filters models.PulseFilterParams) (int, error)
+}
+
 var (
 	_ DBQuerier            = (*pgxpool.Pool)(nil)
 	_ PulseQueryRepository = (*PostgresPulseQueryRepository)(nil)
+	_ PulseCounter         = (*PostgresPulseQueryRepository)(nil)
 )
 
 // NewPulseQueryRepository constructs a PostgresPulseQueryRepository backed by db.
@@ -61,6 +68,25 @@ func (r *PostgresPulseQueryRepository) Ping(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	return r.db.Ping(ctx)
+}
+
+// CountPulses returns the exact number of stored pulses matching filters using a single
+// parameterized SELECT COUNT(*) query against public.pulses.
+func (r *PostgresPulseQueryRepository) CountPulses(ctx context.Context, filters models.PulseFilterParams) (int, error) {
+	if r == nil || r.db == nil {
+		return 0, errors.New("query repository database pool is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	whereSQL, args := buildPulseFilterWhere(filters)
+	var total int
+	countSQL := `SELECT COUNT(*) FROM public.pulses p` + whereSQL
+	if err := r.db.QueryRow(ctx, countSQL, args...).Scan(&total); err != nil {
+		return 0, fmt.Errorf("count pulses: %w", err)
+	}
+	return total, nil
 }
 
 // ListPulses returns filtered, paginated pulses ordered by newest modified timestamp first.
@@ -93,6 +119,7 @@ func (r *PostgresPulseQueryRepository) ListPulses(ctx context.Context, filters m
 			COALESCE(p.tlp, ''),
 			p.created,
 			p.modified,
+			p.collected_at,
 			COUNT(i.id) FILTER (WHERE i.removed_at IS NULL) AS indicator_count,
 			p.tags,
 			p.targeted_countries,
@@ -125,6 +152,7 @@ func (r *PostgresPulseQueryRepository) ListPulses(ctx context.Context, filters m
 			&rec.TLP,
 			&rec.Created,
 			&rec.Modified,
+			&rec.CollectedAt,
 			&rec.IndicatorCount,
 			&rec.Tags,
 			&rec.TargetedCountries,
@@ -166,6 +194,7 @@ func (r *PostgresPulseQueryRepository) GetPulseByID(ctx context.Context, id stri
 			COALESCE(p.tlp, ''),
 			p.created,
 			p.modified,
+			p.collected_at,
 			COUNT(i.id) FILTER (WHERE i.removed_at IS NULL) AS indicator_count,
 			p.tags,
 			p.targeted_countries,
@@ -187,6 +216,7 @@ func (r *PostgresPulseQueryRepository) GetPulseByID(ctx context.Context, id stri
 		&rec.TLP,
 		&rec.Created,
 		&rec.Modified,
+		&rec.CollectedAt,
 		&rec.IndicatorCount,
 		&rec.Tags,
 		&rec.TargetedCountries,
@@ -463,6 +493,7 @@ func (r *PostgresPulseQueryRepository) FindPulsesByIndicatorValue(ctx context.Co
 			COALESCE(p.tlp, ''),
 			p.created,
 			p.modified,
+			p.collected_at,
 			(SELECT COUNT(*) FROM public.indicators i2 WHERE i2.pulse_id = p.id AND i2.removed_at IS NULL) AS indicator_count,
 			p.tags,
 			p.targeted_countries,
@@ -502,6 +533,7 @@ func (r *PostgresPulseQueryRepository) FindPulsesByIndicatorValue(ctx context.Co
 			&m.Pulse.TLP,
 			&m.Pulse.Created,
 			&m.Pulse.Modified,
+			&m.Pulse.CollectedAt,
 			&m.Pulse.IndicatorCount,
 			&m.Pulse.Tags,
 			&m.Pulse.TargetedCountries,
@@ -570,6 +602,17 @@ func buildPulseFilterWhere(filters models.PulseFilterParams) (string, []any) {
 	if filters.ModifiedTo != nil {
 		args = append(args, filters.ModifiedTo.UTC())
 		clauses = append(clauses, fmt.Sprintf("p.modified <= $%d", len(args)))
+	}
+	if filters.CollectedFrom != nil {
+		args = append(args, filters.CollectedFrom.UTC())
+		clauses = append(clauses, fmt.Sprintf("p.collected_at >= $%d", len(args)))
+	}
+	if filters.CollectedTo != nil {
+		args = append(args, filters.CollectedTo.UTC())
+		clauses = append(clauses, fmt.Sprintf("p.collected_at <= $%d", len(args)))
+	}
+	if filters.HasMalware {
+		clauses = append(clauses, "COALESCE(array_length(p.malware_families, 1), 0) > 0")
 	}
 	if malware := strings.TrimSpace(filters.Malware); malware != "" {
 		args = append(args, malware)
@@ -716,6 +759,7 @@ func (r *PostgresPulseQueryRepository) FindRelatedPulses(ctx context.Context, pu
 				COALESCE(p.tlp, '') AS tlp,
 				p.created,
 				p.modified,
+				p.collected_at,
 				(SELECT COUNT(*)::int FROM public.indicators i WHERE i.pulse_id = p.id AND i.removed_at IS NULL) AS indicator_count,
 				p.tags,
 				p.targeted_countries,
@@ -754,7 +798,7 @@ func (r *PostgresPulseQueryRepository) FindRelatedPulses(ctx context.Context, pu
 			WHERE p.id <> $1
 		)
 		SELECT
-			id, name, description, author_name, tlp, created, modified, indicator_count,
+			id, name, description, author_name, tlp, created, modified, collected_at, indicator_count,
 			tags, targeted_countries, industries, malware_families, attack_ids, adversary,
 			shared_ioc_count, shared_iocs, shared_malware, shared_cves, shared_attack_ids,
 			(
@@ -790,6 +834,7 @@ func (r *PostgresPulseQueryRepository) FindRelatedPulses(ctx context.Context, pu
 			&m.Pulse.TLP,
 			&m.Pulse.Created,
 			&m.Pulse.Modified,
+			&m.Pulse.CollectedAt,
 			&m.Pulse.IndicatorCount,
 			&m.Pulse.Tags,
 			&m.Pulse.TargetedCountries,
@@ -979,9 +1024,9 @@ func (r *PostgresPulseQueryRepository) GetPulseTimeline(ctx context.Context, pul
 	var pulseName string
 	err := r.db.QueryRow(
 		ctx,
-		`SELECT COALESCE(name, ''), created, modified FROM public.pulses WHERE id = $1`,
+		`SELECT COALESCE(name, ''), created, modified, collected_at FROM public.pulses WHERE id = $1`,
 		pulseID,
-	).Scan(&pulseName, &out.PulseCreated, &out.PulseModified)
+	).Scan(&pulseName, &out.PulseCreated, &out.PulseModified, &out.PulseCollected)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return out, ErrNotFound
@@ -1016,6 +1061,9 @@ func (r *PostgresPulseQueryRepository) GetPulseTimeline(ctx context.Context, pul
 	}
 	if out.PulseModified == nil {
 		out.MissingTimestamps = append(out.MissingTimestamps, "Pulse modified timestamp not recorded")
+	}
+	if out.PulseCollected == nil {
+		out.MissingTimestamps = append(out.MissingTimestamps, "Pulse collected timestamp not recorded")
 	}
 	if out.IndicatorsMissingTimestamp > 0 {
 		out.MissingTimestamps = append(out.MissingTimestamps, fmt.Sprintf("%d active indicator(s) missing timestamp", out.IndicatorsMissingTimestamp))
@@ -1092,6 +1140,17 @@ func (r *PostgresPulseQueryRepository) GetPulseTimeline(ctx context.Context, pul
 			Detail:         "Latest upstream pulse modification timestamp recorded",
 		})
 	}
+	if out.PulseCollected != nil {
+		ts := out.PulseCollected.UTC()
+		events = append(events, models.PulseTimelineEvent{
+			Timestamp:      &ts,
+			TimestampLabel: ts.Format(time.RFC3339),
+			Precision:      "exact",
+			Source:         "collector",
+			Title:          "Pulse collected",
+			Detail:         "Retrieved and stored by ThreatScope collector",
+		})
+	}
 
 	sort.SliceStable(events, func(i, j int) bool {
 		if events[i].Timestamp == nil || events[j].Timestamp == nil {
@@ -1113,6 +1172,9 @@ func timelineOrderWeight(ev models.PulseTimelineEvent) int {
 	}
 	if ev.Source == "indicator" {
 		return 1
+	}
+	if ev.Source == "collector" {
+		return 3
 	}
 	return 2
 }

@@ -42,7 +42,10 @@ type PulseQueryService struct {
 	queryTimeout time.Duration
 }
 
-var _ QueryService = (*PulseQueryService)(nil)
+var (
+	_ QueryService           = (*PulseQueryService)(nil)
+	_ repository.PulseCounter = (*PulseQueryService)(nil)
+)
 
 // NewPulseQueryService constructs a PulseQueryService with queryTimeout per DB operation.
 func NewPulseQueryService(repo repository.PulseQueryRepository, queryTimeout time.Duration) *PulseQueryService {
@@ -72,6 +75,28 @@ func (s *PulseQueryService) HealthCheck(ctx context.Context) error {
 	defer cancel()
 
 	return s.repo.Ping(pingCtx)
+}
+
+// CountPulses returns the exact count of stored pulses matching filters within queryTimeout.
+func (s *PulseQueryService) CountPulses(ctx context.Context, filters models.PulseFilterParams) (int, error) {
+	if s == nil || s.repo == nil {
+		return 0, errors.New("query service repository is nil")
+	}
+	if filters.ModifiedFrom != nil && filters.ModifiedTo != nil && filters.ModifiedFrom.After(*filters.ModifiedTo) {
+		return 0, fmt.Errorf("%w: modified_from must be <= modified_to", ErrInvalidInput)
+	}
+	if filters.CollectedFrom != nil && filters.CollectedTo != nil && filters.CollectedFrom.After(*filters.CollectedTo) {
+		return 0, fmt.Errorf("%w: collected_from must be <= collected_to", ErrInvalidInput)
+	}
+
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+
+	if counter, ok := s.repo.(repository.PulseCounter); ok {
+		return counter.CountPulses(qCtx, filters)
+	}
+	_, total, err := s.repo.ListPulses(qCtx, filters, 1, 0)
+	return total, err
 }
 
 // ListPulses returns filtered, paginated pulses ordered newest modified first.

@@ -11,6 +11,7 @@ type PulseRecord struct {
 	TLP               string     `json:"tlp"`
 	Created           *time.Time `json:"created"`
 	Modified          *time.Time `json:"modified"`
+	CollectedAt       *time.Time `json:"collected_at"`
 	IndicatorCount    int        `json:"indicator_count"`
 	Tags              []string   `json:"tags"`
 	TargetedCountries []string   `json:"targeted_countries"`
@@ -32,8 +33,11 @@ type PulseFilterParams struct {
 	CVE           string
 	AttackID      string
 	Author        string
+	HasMalware    bool
 	ModifiedFrom  *time.Time
 	ModifiedTo    *time.Time
+	CollectedFrom *time.Time
+	CollectedTo   *time.Time
 }
 
 // FilterOption represents a normalized filter value and the number of matching pulses.
@@ -145,6 +149,7 @@ type PulseTimelineResponse struct {
 	PulseID                    string               `json:"pulse_id"`
 	PulseCreated               *time.Time           `json:"pulse_created"`
 	PulseModified              *time.Time           `json:"pulse_modified"`
+	PulseCollected             *time.Time           `json:"pulse_collected"`
 	FirstIndicatorAt           *time.Time           `json:"first_indicator_at"`
 	LastIndicatorAt            *time.Time           `json:"last_indicator_at"`
 	TotalActiveIndicators      int                  `json:"total_active_indicators"`
@@ -152,4 +157,26 @@ type PulseTimelineResponse struct {
 	IndicatorsMissingTimestamp int                  `json:"indicators_missing_timestamp"`
 	MissingTimestamps          []string             `json:"missing_timestamps"`
 	Events                     []PulseTimelineEvent `json:"events"`
+}
+
+// CollectionStatusResponse is returned by GET /api/v1/collection/status.
+type CollectionStatusResponse struct {
+	Source               string     `json:"source"`
+	Enabled              bool       `json:"enabled"`
+	Running              bool       `json:"running"`
+	Status               string     `json:"status"` // "idle", "running", "ok", "error", "disabled"
+	IntervalSeconds      int        `json:"interval_seconds"`
+	RunCount             int64      `json:"run_count"`
+	LastRunStartedAt     *time.Time `json:"last_run_started_at"`
+	LastRunFinishedAt    *time.Time `json:"last_run_finished_at"`
+	LastSuccessfulSyncAt *time.Time `json:"last_successful_sync_at"`
+	LastModifiedSince    *time.Time `json:"last_modified_since"`
+	NextRunAt            *time.Time `json:"next_run_at"`
+	LastDurationMs       int64      `json:"last_duration_ms"`
+	LastError            string     `json:"last_error"`
+	PulsesFetched        int        `json:"pulses_fetched"`
+	PulsesInserted       int        `json:"pulses_inserted"`
+	PulsesUpdated        int        `json:"pulses_updated"`
+	PulsesUnchanged      int        `json:"pulses_unchanged"`
+	PulsesFailed         int        `json:"pulses_failed"`
 }

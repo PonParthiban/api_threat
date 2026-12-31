@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"alienvault-collector/internal/models"
 
@@ -532,5 +533,131 @@ func TestSavePulseWithResult_OutboxInsertError_RollsBack(t *testing.T) {
 	}
 	if tx.commitCalls != 0 || tx.rollbackCalls != 1 {
 		t.Fatalf("expected rollback without commit on outbox error (commits=%d rollbacks=%d)", tx.commitCalls, tx.rollbackCalls)
+	}
+}
+
+func TestParseOTXTimestamp(t *testing.T) {
+	if got, err := ParseOTXTimestamp(""); err != nil || got != nil {
+		t.Fatalf("expected nil, nil for empty timestamp, got %v, %v", got, err)
+	}
+
+	rfc, err := ParseOTXTimestamp("2026-12-31T14:30:45+05:30")
+	if err != nil || rfc == nil {
+		t.Fatalf("unexpected error parsing RFC3339 with offset: %v", err)
+	}
+	if rfc.Location() != time.UTC || rfc.Format(time.RFC3339) != "2026-12-31T09:00:45Z" {
+		t.Fatalf("expected UTC 2026-12-31T09:00:45Z, got %s", rfc.Format(time.RFC3339))
+	}
+
+	naive, err := ParseOTXTimestamp("2026-12-31T12:05:10.123456")
+	if err != nil || naive == nil {
+		t.Fatalf("unexpected error parsing naive ISO timestamp: %v", err)
+	}
+	if naive.Location() != time.UTC || naive.Year() != 2026 || naive.Hour() != 12 || naive.Minute() != 5 {
+		t.Fatalf("expected naive ISO parsed as UTC 12:05, got %v", naive)
+	}
+
+	if _, err := ParseOTXTimestamp("not-a-timestamp"); err == nil {
+		t.Fatal("expected error for invalid timestamp string")
+	}
+}
+
+func TestSavePulseWithResult_RecordsCollectedAtUTC(t *testing.T) {
+	tx := &fakeTx{}
+	pool := &fakeTxBeginner{tx: tx}
+	repo := NewPulseRepository(pool)
+
+	p := samplePulse()
+	p.Created = "2026-12-30T18:00:00"
+	p.Modified = "2026-12-31T09:15:00Z"
+
+	before := time.Now().UTC().Add(-time.Second)
+	res, err := repo.SavePulseWithResult(context.Background(), p)
+	after := time.Now().UTC().Add(time.Second)
+	if err != nil {
+		t.Fatalf("SavePulseWithResult failed: %v", err)
+	}
+	if res.Outcome != PulseInserted {
+		t.Fatalf("expected PulseInserted, got %s", res.Outcome)
+	}
+	if len(tx.queryRowCalls) != 1 {
+		t.Fatalf("expected 1 pulse upsert query, got %d", len(tx.queryRowCalls))
+	}
+	call := tx.queryRowCalls[0]
+	if !strings.Contains(call.sql, "collected_at") || !strings.Contains(call.sql, "collected_at = EXCLUDED.collected_at") {
+		t.Fatalf("expected upsert SQL to insert and update collected_at, got: %s", call.sql)
+	}
+	if len(call.args) < 8 {
+		t.Fatalf("expected at least 8 args, got %d", len(call.args))
+	}
+	createdArg, ok := call.args[5].(time.Time)
+	if !ok || createdArg.Location() != time.UTC || createdArg.Format(time.RFC3339) != "2026-12-30T18:00:00Z" {
+		t.Fatalf("expected created arg UTC time.Time 2026-12-30T18:00:00Z, got %#v", call.args[5])
+	}
+	collectedArg, ok := call.args[7].(time.Time)
+	if !ok || collectedArg.Location() != time.UTC || collectedArg.Before(before) || collectedArg.After(after) {
+		t.Fatalf("expected collected_at arg near now UTC, got %#v", call.args[7])
+	}
+}
+
+func TestSavePulseWithResult_RejectsInvalidTimestamp(t *testing.T) {
+	tx := &fakeTx{}
+	pool := &fakeTxBeginner{tx: tx}
+	repo := NewPulseRepository(pool)
+
+	p := samplePulse()
+	p.Created = "definitely-not-a-date"
+	if _, err := repo.SavePulseWithResult(context.Background(), p); err == nil {
+		t.Fatal("expected error for invalid created timestamp")
+	}
+	if tx.commitCalls != 0 || tx.rollbackCalls != 1 {
+		t.Fatalf("expected rollback without commit on invalid timestamp (commits=%d rollbacks=%d)", tx.commitCalls, tx.rollbackCalls)
+	}
+}
+
+type fakeStatusDB struct {
+	execCalls []queryCall
+}
+
+func (f *fakeStatusDB) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	f.execCalls = append(f.execCalls, queryCall{sql: sql, args: args})
+	return pgconn.CommandTag{}, nil
+}
+
+func (f *fakeStatusDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return fakeRow{err: pgx.ErrNoRows}
+}
+
+func TestCollectionStatusRepository_PreservesLastSuccessOnFailure(t *testing.T) {
+	db := &fakeStatusDB{}
+	repo := NewCollectionStatusRepository(db)
+
+	if got, err := repo.GetCollectionStatus(context.Background(), DefaultCheckpointSource); err != nil || got != nil {
+		t.Fatalf("expected nil, nil when absent, got %+v, %v", got, err)
+	}
+
+	now := time.Now().UTC()
+	if err := repo.MarkCollectionRunning(context.Background(), DefaultCheckpointSource, now); err != nil {
+		t.Fatalf("MarkCollectionRunning failed: %v", err)
+	}
+	if err := repo.RecordCollectionResult(context.Background(), CollectionStatusRecord{
+		Source:            DefaultCheckpointSource,
+		LastRunStartedAt:  &now,
+		LastRunFinishedAt: &now,
+		LastStatus:        CollectionStatusError,
+		LastError:         "OTX timeout",
+		PulsesFetched:     10,
+	}); err != nil {
+		t.Fatalf("RecordCollectionResult failed: %v", err)
+	}
+	if len(db.execCalls) != 2 {
+		t.Fatalf("expected 2 exec calls, got %d", len(db.execCalls))
+	}
+	sql := db.execCalls[1].sql
+	if !strings.Contains(sql, "WHEN EXCLUDED.last_status = 'ok' THEN EXCLUDED.last_success_at") {
+		t.Fatalf("expected SQL to preserve last_success_at across errors, got: %s", sql)
+	}
+	if db.execCalls[1].args[3] != nil {
+		t.Fatalf("expected nil successAt arg on error, got %#v", db.execCalls[1].args[3])
 	}
 }

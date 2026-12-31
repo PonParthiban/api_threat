@@ -108,7 +108,20 @@ type AIAskResponse struct {
 	Provider          string          `json:"provider"`
 	Model             string          `json:"model"`
 	AIGenerated       bool            `json:"ai_generated"`
+	TraceID           string          `json:"trace_id,omitempty"`
 	Trace             *AIAskTrace     `json:"trace,omitempty"`
+}
+
+// AIAskTraceToolCall records one validated read-only tool invocation during hybrid execution.
+type AIAskTraceToolCall struct {
+	Step          int    `json:"step"`
+	ToolName      string `json:"tool_name"`
+	Arguments     any    `json:"arguments,omitempty"`
+	SourceStore   string `json:"source_store"` // "postgresql", "clickhouse", "rust_retrieval"
+	DurationMs    int64  `json:"duration_ms"`
+	ResultBytes   int    `json:"result_bytes,omitempty"`
+	Error         string `json:"error,omitempty"`
+	BlockedReason string `json:"blocked_reason,omitempty"`
 }
 
 // AIAskTrace exposes request-scoped execution details when include_trace=true.
@@ -117,6 +130,7 @@ type AIAskTrace struct {
 	Classification *AIAskTraceClassification `json:"classification,omitempty"`
 	Retrieval      *AIAskTraceRetrieval      `json:"retrieval,omitempty"`
 	Analytics      *AIAskTraceAnalytics      `json:"analytics,omitempty"`
+	ToolCalls      []AIAskTraceToolCall      `json:"tool_calls,omitempty"`
 	LLMCallCount   int                       `json:"llm_call_count"`
 	LLMCalls       []AIAskTraceLLMCall       `json:"llm_calls"`
 	Timings        AIAskTraceTimings         `json:"timings"`

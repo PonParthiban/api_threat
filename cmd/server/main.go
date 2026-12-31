@@ -16,13 +16,16 @@ import (
 	"alienvault-collector/internal/database"
 	"alienvault-collector/internal/httpapi"
 	"alienvault-collector/internal/repository"
+	"alienvault-collector/internal/scheduler"
 	"alienvault-collector/internal/services"
 	"alienvault-collector/web"
 )
 
 const (
-	dbConnectTimeout  = 10 * time.Second
-	readHeaderTimeout = 5 * time.Second
+	dbConnectTimeout   = 10 * time.Second
+	readHeaderTimeout  = 5 * time.Second
+	collectorTxTimeout = 30 * time.Second
+	collectorHTTPTime  = 30 * time.Second
 )
 
 func main() {
@@ -94,6 +97,7 @@ func main() {
 		if clientErr != nil {
 			log.Printf("Ollama client init failed: %v", clientErr)
 		} else {
+			ollamaClient.SetNumPredict(ollamaCfg.NumPredict)
 			providers = append(providers, services.AIProviderRegistration{
 				ID:     services.AIProviderOllama,
 				Label:  services.AIProviderLabelOllama,
@@ -142,16 +146,101 @@ func main() {
 		)
 	}
 
+	checkpointRepo := repository.NewCheckpointRepository(db)
+	statusRepo := repository.NewCollectionStatusRepository(db)
+
+	var (
+		collectSched    *scheduler.Scheduler
+		collectDone     chan struct{}
+		collectEnabled  bool
+		collectInterval time.Duration
+	)
+	collectCfg, autoEnabled, collectCfgErr := config.LoadAutoCollectConfig()
+	if collectCfgErr != nil {
+		log.Printf("Automatic collection disabled due to invalid config: %v", collectCfgErr)
+	} else if autoEnabled {
+		otxClient := clients.NewAlienVaultClient(collectCfg.APIKey)
+		otxClient.PageLimit = collectCfg.PageLimit
+		otxClient.RequestTimeout = collectorHTTPTime
+
+		pulseWriteRepo := repository.NewPulseRepository(db)
+		pulseWriteRepo.SoftDeleteRemovedIndicators = collectCfg.SoftDeleteRemovedIndicators
+		pulseWriteSvc := services.NewPulseService(otxClient, pulseWriteRepo)
+
+		sched, schedErr := scheduler.New(collectCfg.CollectionInterval, 0, func(ctx context.Context) error {
+			summary, err := services.RunTrackedCollection(ctx, pulseWriteSvc, checkpointRepo, statusRepo, services.CheckpointCollectOptions{
+				Source:              repository.DefaultCheckpointSource,
+				Overlap:             collectCfg.CheckpointOverlap,
+				InitialRunTimeout:   collectCfg.InitialRunTimeout,
+				RunTimeout:          collectCfg.RunTimeout,
+				SoftDeleteEnabled:   collectCfg.SoftDeleteRemovedIndicators,
+				InitialLookbackDays: collectCfg.InitialLookbackDays,
+				CollectOptions: services.CollectOptions{
+					TxTimeout: collectorTxTimeout,
+					MaxPages:  collectCfg.MaxPages,
+				},
+			})
+			if err != nil {
+				log.Printf(
+					"Automatic collection run failed (fetched=%d inserted=%d updated=%d unchanged=%d failed=%d): %v",
+					summary.PulsesFetched, summary.PulsesInserted, summary.PulsesUpdated, summary.PulsesUnchanged, summary.PulsesFailed, err,
+				)
+				return err
+			}
+			log.Printf(
+				"Automatic collection run succeeded (fetched=%d inserted=%d updated=%d unchanged=%d indicators=%d checkpoint_updated=%t)",
+				summary.PulsesFetched, summary.PulsesInserted, summary.PulsesUpdated, summary.PulsesUnchanged, summary.IndicatorsSaved, summary.CheckpointUpdated,
+			)
+			return nil
+		})
+		if schedErr != nil {
+			log.Printf("Automatic collection scheduler init failed: %v", schedErr)
+		} else {
+			collectSched = sched
+			collectEnabled = true
+			collectInterval = collectCfg.CollectionInterval
+			collectDone = make(chan struct{})
+			go func() {
+				defer close(collectDone)
+				log.Printf(
+					"Starting automatic OTX collection every %s (overlap: %s, initial timeout: %s, incremental timeout: %s)",
+					collectCfg.CollectionInterval,
+					collectCfg.CheckpointOverlap,
+					collectCfg.InitialRunTimeout,
+					collectCfg.RunTimeout,
+				)
+				if err := collectSched.Start(rootCtx); err != nil {
+					log.Printf("Automatic collection scheduler stopped with error: %v", err)
+				} else {
+					log.Println("Automatic collection scheduler stopped cleanly.")
+				}
+			}()
+		}
+	} else {
+		log.Println("Automatic OTX collection disabled (set OTX_API_KEY and COLLECTION_INTERVAL>0 to enable)")
+	}
+
+	collectionStatusSvc := services.NewCollectionStatusService(
+		repository.DefaultCheckpointSource,
+		collectEnabled,
+		collectInterval,
+		cfg.QueryTimeout,
+		statusRepo,
+		checkpointRepo,
+		collectSched,
+	)
+
 	uiFS, hasUI := web.DistFS()
 	if hasUI {
 		log.Println("Serving embedded React UI from web/dist")
 	} else {
 		log.Println("Embedded UI not found (web/dist not built); serving API endpoints only")
 	}
-	router := httpapi.NewRouterWithAnalyticsAndAI(
+	router := httpapi.NewRouterWithAnalyticsAIAndCollection(
 		queryService,
 		analyticsService,
 		aiService,
+		collectionStatusSvc,
 		ollamaCfg.Timeout,
 		ollamaCfg.AllowedHosts,
 		uiFS,
@@ -194,6 +283,14 @@ func main() {
 		}
 		if srvErr := <-errCh; srvErr != nil {
 			log.Printf("HTTP server exit error: %v", srvErr)
+		}
+		if collectDone != nil {
+			log.Println("Waiting for automatic collection scheduler to stop...")
+			select {
+			case <-collectDone:
+			case <-time.After(cfg.ShutdownTimeout):
+				log.Printf("Timed out waiting for automatic collection scheduler after %s", cfg.ShutdownTimeout)
+			}
 		}
 		log.Println("REST API server stopped cleanly.")
 	}

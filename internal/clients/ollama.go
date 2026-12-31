@@ -70,6 +70,7 @@ type OllamaMessage struct {
 // OllamaOptions holds runtime inference options passed to Ollama.
 type OllamaOptions struct {
 	NumCtx      int     `json:"num_ctx"`
+	NumPredict  int     `json:"num_predict,omitempty"`
 	Temperature float64 `json:"temperature"`
 }
 
@@ -100,10 +101,23 @@ type HTTPOllamaClient struct {
 	timeout    time.Duration
 	keepAlive  string
 	numCtx     int
+	numPredict int
 	httpClient *http.Client
 }
 
-var _ OllamaClient = (*HTTPOllamaClient)(nil)
+var (
+	_ OllamaClient               = (*HTTPOllamaClient)(nil)
+	_ StructuredChatTracer       = (*HTTPOllamaClient)(nil)
+	_ StructuredChatBudgetTracer = (*HTTPOllamaClient)(nil)
+)
+
+// SetNumPredict configures the default output token limit (options.num_predict) for Ollama calls.
+func (c *HTTPOllamaClient) SetNumPredict(n int) {
+	if c == nil || n <= 0 {
+		return
+	}
+	c.numPredict = n
+}
 
 // NewHTTPOllamaClient constructs a local Ollama HTTP client with strict timeout and no redirects.
 func NewHTTPOllamaClient(baseURL, model string, timeout time.Duration, keepAlive string, numCtx int) (*HTTPOllamaClient, error) {
@@ -150,6 +164,11 @@ func (c *HTTPOllamaClient) ChatStructured(ctx context.Context, systemPrompt, use
 
 // ChatStructuredWithMeta sends a non-streaming /api/chat request and returns content alongside duration and token usage.
 func (c *HTTPOllamaClient) ChatStructuredWithMeta(ctx context.Context, systemPrompt, userPrompt string, schema json.RawMessage) (ChatStructuredResult, error) {
+	return c.ChatStructuredWithBudget(ctx, systemPrompt, userPrompt, schema, 0)
+}
+
+// ChatStructuredWithBudget sends a non-streaming /api/chat request bounded by min(default num_predict, maxTokens).
+func (c *HTTPOllamaClient) ChatStructuredWithBudget(ctx context.Context, systemPrompt, userPrompt string, schema json.RawMessage, maxTokens int) (ChatStructuredResult, error) {
 	started := time.Now()
 	if c == nil || c.httpClient == nil {
 		return ChatStructuredResult{DurationMs: time.Since(started).Milliseconds()}, fmt.Errorf("%w: client not initialized", ErrOllamaUnavailable)
@@ -160,6 +179,11 @@ func (c *HTTPOllamaClient) ChatStructuredWithMeta(ctx context.Context, systemPro
 
 	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
+
+	effectiveNumPredict := c.numPredict
+	if maxTokens > 0 && (effectiveNumPredict <= 0 || maxTokens < effectiveNumPredict) {
+		effectiveNumPredict = maxTokens
+	}
 
 	payload := OllamaChatRequest{
 		Model: c.model,
@@ -173,6 +197,7 @@ func (c *HTTPOllamaClient) ChatStructuredWithMeta(ctx context.Context, systemPro
 		Format:    schema,
 		Options: OllamaOptions{
 			NumCtx:      c.numCtx,
+			NumPredict:  effectiveNumPredict,
 			Temperature: defaultOllamaTemperature,
 		},
 	}

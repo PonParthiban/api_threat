@@ -1385,3 +1385,68 @@ func TestHandler_AskQuestionTracePaths(t *testing.T) {
 	}
 	t.Logf("TRACE_EXAMPLE_MIXED=%s", string(rawMixed))
 }
+
+type stubCollectionStatusProvider struct {
+	status models.CollectionStatusResponse
+	err    error
+}
+
+func (s *stubCollectionStatusProvider) GetCollectionStatus(ctx context.Context) (models.CollectionStatusResponse, error) {
+	return s.status, s.err
+}
+
+func TestCollectionStatusEndpoint(t *testing.T) {
+	lastOK := time.Date(2026, 12, 31, 14, 0, 0, 0, time.UTC)
+	provider := &stubCollectionStatusProvider{
+		status: models.CollectionStatusResponse{
+			Source:               repository.DefaultCheckpointSource,
+			Enabled:              true,
+			Running:              false,
+			Status:               "ok",
+			IntervalSeconds:      1800,
+			LastSuccessfulSyncAt: &lastOK,
+			PulsesFetched:        20,
+			PulsesInserted:       4,
+			PulsesUpdated:        2,
+		},
+	}
+
+	router := NewRouterWithAnalyticsAIAndCollection(&fakeQueryService{}, nil, nil, provider, time.Second, nil, nil, false)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/collection/status", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var got models.CollectionStatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if !got.Enabled || got.Status != "ok" || got.IntervalSeconds != 1800 || got.LastSuccessfulSyncAt == nil {
+		t.Fatalf("unexpected collection status payload: %+v", got)
+	}
+
+	badReq := httptest.NewRequest(http.MethodGet, "/api/v1/collection/status?foo=bar", nil)
+	badRec := httptest.NewRecorder()
+	router.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on unexpected query param, got %d", badRec.Code)
+	}
+
+	// Default router without collection provider returns disabled cleanly.
+	disabledRouter := NewRouter(&fakeQueryService{})
+	disReq := httptest.NewRequest(http.MethodGet, "/api/v1/collection/status", nil)
+	disRec := httptest.NewRecorder()
+	disabledRouter.ServeHTTP(disRec, disReq)
+	if disRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 disabled status, got %d", disRec.Code)
+	}
+	var disGot models.CollectionStatusResponse
+	if err := json.Unmarshal(disRec.Body.Bytes(), &disGot); err != nil {
+		t.Fatalf("unmarshal disabled status failed: %v", err)
+	}
+	if disGot.Enabled || disGot.Status != "disabled" {
+		t.Fatalf("expected disabled status, got %+v", disGot)
+	}
+}

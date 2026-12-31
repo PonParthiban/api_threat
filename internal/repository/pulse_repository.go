@@ -121,8 +121,9 @@ func (r *PostgresPulseRepository) SavePulseWithResult(ctx context.Context, pulse
 
 	deduped := deduplicateIndicators(pulse.Indicators)
 	indicatorsHash := computeIndicatorsHash(deduped, r.SoftDeleteRemovedIndicators)
+	collectedAt := time.Now().UTC()
 
-	outcome, err := upsertPulse(ctx, tx, pulse, indicatorsHash)
+	outcome, err := upsertPulseWithCollectedAt(ctx, tx, pulse, indicatorsHash, collectedAt)
 	if err != nil {
 		return result, err
 	}
@@ -219,11 +220,20 @@ func (r *PostgresPulseRepository) ListUnbackfilledPulses(ctx context.Context, li
 }
 
 func upsertPulse(ctx context.Context, db DBTX, pulse models.Pulse, indicatorsHash string) (PulseSaveOutcome, error) {
+	return upsertPulseWithCollectedAt(ctx, db, pulse, indicatorsHash, time.Now().UTC())
+}
+
+func upsertPulseWithCollectedAt(ctx context.Context, db DBTX, pulse models.Pulse, indicatorsHash string, collectedAt time.Time) (PulseSaveOutcome, error) {
 	if db == nil {
 		return "", errors.New("database executor is nil")
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if collectedAt.IsZero() {
+		collectedAt = time.Now().UTC()
+	} else {
+		collectedAt = collectedAt.UTC()
 	}
 
 	tags := normalizeStringSlice(pulse.Tags)
@@ -234,13 +244,22 @@ func upsertPulse(ctx context.Context, db DBTX, pulse models.Pulse, indicatorsHas
 	adversary := strings.TrimSpace(pulse.Adversary)
 	metadataHash := computeMetadataHash(tags, countries, industries, malware, attackIDs, adversary)
 
+	createdParam, err := parseTimestampParam(pulse.Created)
+	if err != nil {
+		return "", fmt.Errorf("parse created timestamp for pulse %s: %w", pulse.ID, err)
+	}
+	modifiedParam, err := parseTimestampParam(pulse.Modified)
+	if err != nil {
+		return "", fmt.Errorf("parse modified timestamp for pulse %s: %w", pulse.ID, err)
+	}
+
 	query := `
 		INSERT INTO pulses (
 			id, name, description, author_name,
-			tlp, created, modified, indicators_hash,
+			tlp, created, modified, collected_at, indicators_hash,
 			tags, targeted_countries, industries, malware_families, attack_ids, adversary, metadata_hash
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 		ON CONFLICT (id)
 		DO UPDATE SET
 			name = EXCLUDED.name,
@@ -248,6 +267,7 @@ func upsertPulse(ctx context.Context, db DBTX, pulse models.Pulse, indicatorsHas
 			author_name = EXCLUDED.author_name,
 			tlp = EXCLUDED.tlp,
 			modified = EXCLUDED.modified,
+			collected_at = EXCLUDED.collected_at,
 			indicators_hash = EXCLUDED.indicators_hash,
 			tags = EXCLUDED.tags,
 			targeted_countries = EXCLUDED.targeted_countries,
@@ -274,7 +294,7 @@ func upsertPulse(ctx context.Context, db DBTX, pulse models.Pulse, indicatorsHas
 	`
 
 	var inserted bool
-	err := db.QueryRow(
+	err = db.QueryRow(
 		ctx,
 		query,
 		pulse.ID,
@@ -282,8 +302,9 @@ func upsertPulse(ctx context.Context, db DBTX, pulse models.Pulse, indicatorsHas
 		pulse.Description,
 		pulse.AuthorName,
 		pulse.TLP,
-		nullableTimestamp(pulse.Created),
-		nullableTimestamp(pulse.Modified),
+		createdParam,
+		modifiedParam,
+		collectedAt,
 		indicatorsHash,
 		tags,
 		countries,
@@ -343,7 +364,12 @@ func upsertIndicators(ctx context.Context, db DBTX, pulseID string, indicators [
 			return fmt.Errorf("insert indicators for pulse %s: %w", pulseID, err)
 		}
 
-		_, err := db.Exec(
+		indCreated, err := parseTimestampParam(indicator.Created)
+		if err != nil {
+			return fmt.Errorf("parse created timestamp for indicator %d on pulse %s: %w", indicator.ID, pulseID, err)
+		}
+
+		_, err = db.Exec(
 			ctx,
 			query,
 			indicator.ID,
@@ -351,7 +377,7 @@ func upsertIndicators(ctx context.Context, db DBTX, pulseID string, indicators [
 			indicator.Indicator,
 			indicator.Type,
 			indicator.IsActive == 1,
-			nullableTimestamp(indicator.Created),
+			indCreated,
 		)
 		if err != nil {
 			return fmt.Errorf("insert indicator %d for pulse %s: %w", indicator.ID, pulseID, err)
@@ -471,9 +497,38 @@ func computeMetadataHash(tags, countries, industries, malware, attackIDs []strin
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func nullableTimestamp(ts string) any {
-	if strings.TrimSpace(ts) == "" {
-		return nil
+// ParseOTXTimestamp parses an OTX timestamp string into UTC time.Time.
+// Empty strings return (nil, nil). Naive ISO timestamps without a timezone offset
+// are interpreted as UTC rather than the PostgreSQL session timezone.
+func ParseOTXTimestamp(ts string) (*time.Time, error) {
+	trimmed := strings.TrimSpace(ts)
+	if trimmed == "" {
+		return nil, nil
 	}
-	return ts
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05.999999",
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05.999999-07:00",
+		"2006-01-02 15:04:05-07:00",
+		"2006-01-02 15:04:05",
+	} {
+		if t, err := time.Parse(layout, trimmed); err == nil {
+			utc := t.UTC()
+			return &utc, nil
+		}
+	}
+	return nil, fmt.Errorf("invalid OTX timestamp %q", ts)
+}
+
+func parseTimestampParam(ts string) (any, error) {
+	parsed, err := ParseOTXTimestamp(ts)
+	if err != nil {
+		return nil, err
+	}
+	if parsed == nil {
+		return nil, nil
+	}
+	return *parsed, nil
 }

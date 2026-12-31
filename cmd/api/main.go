@@ -60,11 +60,12 @@ func main() {
 	pulseRepo := repository.NewPulseRepository(db)
 	pulseRepo.SoftDeleteRemovedIndicators = cfg.SoftDeleteRemovedIndicators
 	checkpointRepo := repository.NewCheckpointRepository(db)
+	statusRepo := repository.NewCollectionStatusRepository(db)
 	pulseService := services.NewPulseService(client, pulseRepo)
 
 	// 5. Run once or on a recurring schedule depending on COLLECTION_INTERVAL
 	if cfg.CollectionInterval <= 0 {
-		if err := collectOnce(rootCtx, pulseService, checkpointRepo, cfg); err != nil {
+		if err := collectOnce(rootCtx, pulseService, checkpointRepo, statusRepo, cfg); err != nil {
 			db.Close()
 			stop()
 			log.Fatalf("Collection failed: %v", err)
@@ -77,7 +78,7 @@ func main() {
 	// Pass 0 runTimeout to scheduler because CollectWithCheckpoint selects
 	// InitialRunTimeout for full runs and RunTimeout for incremental runs.
 	sched, err := scheduler.New(cfg.CollectionInterval, 0, func(ctx context.Context) error {
-		return collectOnce(ctx, pulseService, checkpointRepo, cfg)
+		return collectOnce(ctx, pulseService, checkpointRepo, statusRepo, cfg)
 	})
 	if err != nil {
 		db.Close()
@@ -105,11 +106,12 @@ func collectOnce(
 	ctx context.Context,
 	pulseService *services.PulseService,
 	checkpointRepo repository.CheckpointRepository,
+	statusRepo repository.CollectionStatusRepository,
 	cfg config.Config,
 ) error {
 	fmt.Println("\nFetching pulses from AlienVault...")
 
-	summary, collectErr := pulseService.CollectWithCheckpoint(ctx, checkpointRepo, services.CheckpointCollectOptions{
+	summary, runErr := services.RunTrackedCollection(ctx, pulseService, checkpointRepo, statusRepo, services.CheckpointCollectOptions{
 		Source:              repository.DefaultCheckpointSource,
 		Overlap:             cfg.CheckpointOverlap,
 		InitialRunTimeout:   cfg.InitialRunTimeout,
@@ -145,15 +147,9 @@ func collectOnce(
 	}
 	fmt.Println("================================")
 
-	return collectionResultError(summary, collectErr)
+	return runErr
 }
 
 func collectionResultError(summary services.CollectSummary, collectErr error) error {
-	if collectErr != nil {
-		return fmt.Errorf("collection error: %w", collectErr)
-	}
-	if summary.PulsesFailed > 0 {
-		return fmt.Errorf("%d pulse(s) failed to save", summary.PulsesFailed)
-	}
-	return nil
+	return services.CollectionResultError(summary, collectErr)
 }

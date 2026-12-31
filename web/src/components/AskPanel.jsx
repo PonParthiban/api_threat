@@ -20,6 +20,7 @@ import {
   aiExplainPulse,
   aiSearchFilters,
   fetchAIStatus,
+  fetchAITrace,
   fetchPulseFilters,
 } from "../api.js";
 import { EMPTY_PULSE_FILTERS } from "../pulseFilters.js";
@@ -340,7 +341,30 @@ export function AskPanel({
   function handleToggleTrace() {
     const next = !showTrace;
     setShowTrace(next);
-    if (next && askResult && !askResult.trace && lastAskParamsRef.current && !isBusy) {
+    if (!next || !askResult || askResult.trace || isBusy) {
+      return;
+    }
+    if (askResult.trace_id) {
+      fetchAITrace(askResult.trace_id)
+        .then((cached) => {
+          setAskResult((prev) =>
+            prev && prev.trace_id === askResult.trace_id ? { ...prev, trace: cached } : prev,
+          );
+        })
+        .catch(() => {
+          if (lastAskParamsRef.current) {
+            executeAsk(
+              {
+                ...lastAskParamsRef.current,
+                provider: selectedProvider || lastAskParamsRef.current.provider,
+              },
+              true,
+            );
+          }
+        });
+      return;
+    }
+    if (lastAskParamsRef.current) {
       executeAsk(
         {
           ...lastAskParamsRef.current,

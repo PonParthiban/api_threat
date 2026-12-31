@@ -118,3 +118,34 @@ func TestHTTPOllamaClient_OfflineTimeoutCancelAndRedirects(t *testing.T) {
 		t.Fatalf("expected ErrOllamaBadResponse, got %v", err)
 	}
 }
+
+func TestHTTPOllamaClient_NumPredictBudget(t *testing.T) {
+	var seenOpts map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		seenOpts, _ = body["options"].(map[string]any)
+		_, _ = w.Write([]byte(`{"model":"qwen3.5:4b","done":true,"message":{"role":"assistant","content":"{\"ok\":true}"}}`))
+	}))
+	defer server.Close()
+
+	client, err := NewHTTPOllamaClient(server.URL, "qwen3.5:4b", 5*time.Second, "10m", 4096)
+	if err != nil {
+		t.Fatalf("NewHTTPOllamaClient: %v", err)
+	}
+	client.SetNumPredict(512)
+
+	if _, err := client.ChatStructuredWithBudget(context.Background(), "sys", "usr", nil, 160); err != nil {
+		t.Fatalf("ChatStructuredWithBudget failed: %v", err)
+	}
+	if seenOpts["num_predict"] != float64(160) {
+		t.Fatalf("expected options.num_predict=160, got %v", seenOpts["num_predict"])
+	}
+
+	if _, err := client.ChatStructuredWithBudget(context.Background(), "sys", "usr", nil, 999); err != nil {
+		t.Fatalf("ChatStructuredWithBudget failed: %v", err)
+	}
+	if seenOpts["num_predict"] != float64(512) {
+		t.Fatalf("expected options.num_predict capped at client default 512, got %v", seenOpts["num_predict"])
+	}
+}

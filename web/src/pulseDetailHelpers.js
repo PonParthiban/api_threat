@@ -1,8 +1,120 @@
+export const DISPLAY_TIMEZONE = "Asia/Kolkata";
+export const DISPLAY_TIMEZONE_LABEL = "IST";
+
+const IST_DATE_TIME_FORMATTER = new Intl.DateTimeFormat("en-IN", {
+  timeZone: DISPLAY_TIMEZONE,
+  day: "2-digit",
+  month: "short",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+
 export function formatTimestamp(value) {
   if (!value) return "—";
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) return String(value);
-  return d.toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC");
+  const parts = IST_DATE_TIME_FORMATTER.formatToParts(d);
+  const get = (type) => parts.find((p) => p.type === type)?.value || "";
+  const day = get("day");
+  const month = get("month");
+  const year = get("year");
+  const hour = get("hour") === "24" ? "00" : get("hour");
+  const minute = get("minute");
+  return `${day} ${month} ${year}, ${hour}:${minute} ${DISPLAY_TIMEZONE_LABEL}`;
+}
+
+export function formatRelativeTime(value, nowMs = Date.now()) {
+  if (!value) return "";
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return "";
+  const diffSec = Math.round((nowMs - d.getTime()) / 1000);
+  if (diffSec < -45) {
+    const aheadSec = Math.abs(diffSec);
+    if (aheadSec < 3600) {
+      const mins = Math.max(1, Math.round(aheadSec / 60));
+      return `in ${mins} minute${mins === 1 ? "" : "s"}`;
+    }
+    const hrs = Math.round(aheadSec / 3600);
+    return `in ${hrs} hour${hrs === 1 ? "" : "s"}`;
+  }
+  if (diffSec < 45) return "just now";
+  if (diffSec < 3600) {
+    const mins = Math.round(diffSec / 60);
+    return `${mins} minute${mins === 1 ? "" : "s"} ago`;
+  }
+  if (diffSec < 86400) {
+    const hrs = Math.round(diffSec / 3600);
+    return `${hrs} hour${hrs === 1 ? "" : "s"} ago`;
+  }
+  if (diffSec < 86400 * 30) {
+    const days = Math.round(diffSec / 86400);
+    return `${days} day${days === 1 ? "" : "s"} ago`;
+  }
+  if (diffSec < 86400 * 365) {
+    const months = Math.round(diffSec / (86400 * 30));
+    return `${months} month${months === 1 ? "" : "s"} ago`;
+  }
+  const years = Math.round(diffSec / (86400 * 365));
+  return `${years} year${years === 1 ? "" : "s"} ago`;
+}
+
+export function formatTimestampWithRelative(value, nowMs = Date.now()) {
+  if (!value) return { absolute: "—", relative: "" };
+  const absolute = formatTimestamp(value);
+  const relative = formatRelativeTime(value, nowMs);
+  return { absolute, relative };
+}
+
+export function formatSyncStatusSummary(syncStatus, nowMs = Date.now()) {
+  if (!syncStatus) {
+    return { label: "Checking sync...", tone: "warn", detail: "", error: "" };
+  }
+  const lastSuccess = syncStatus.last_successful_sync_at;
+  const lastSuccessAbs = lastSuccess ? formatTimestamp(lastSuccess) : "";
+  const lastSuccessRel = lastSuccess ? formatRelativeTime(lastSuccess, nowMs) : "";
+
+  if (syncStatus.running || syncStatus.status === "running") {
+    return {
+      label: "Syncing pulses...",
+      tone: "warn",
+      detail: lastSuccessAbs ? `Last OK: ${lastSuccessAbs}` : "Initial sync in progress",
+      error: "",
+    };
+  }
+  if (syncStatus.status === "error") {
+    return {
+      label: "Last sync failed",
+      tone: "err",
+      detail: lastSuccessAbs ? `Last OK: ${lastSuccessAbs} (${lastSuccessRel})` : "No successful sync yet",
+      error: syncStatus.last_error || "Collection error",
+    };
+  }
+  if (lastSuccess) {
+    return {
+      label: `Synced ${lastSuccessRel}`,
+      tone: "ok",
+      detail: lastSuccessAbs,
+      error: "",
+    };
+  }
+  if (syncStatus.enabled === false || syncStatus.status === "disabled") {
+    return {
+      label: "Auto-sync disabled",
+      tone: "warn",
+      detail: "Set OTX_API_KEY and COLLECTION_INTERVAL",
+      error: "",
+    };
+  }
+  return {
+    label: "Awaiting first sync",
+    tone: "warn",
+    detail: syncStatus.interval_seconds
+      ? `Every ${Math.max(1, Math.round(syncStatus.interval_seconds / 60))}m`
+      : "",
+    error: "",
+  };
 }
 
 export function tlpBadgeClass(tlp) {
