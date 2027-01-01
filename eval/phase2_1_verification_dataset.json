@@ -1,0 +1,34 @@
+{
+  "version": "1.0.0",
+  "created_at": "2026-12-31T22:10:00+05:30",
+  "description": "Phase 2.1 verification dataset separating genuine LLM tool selection, multi-step tool flows, deterministic routing, security boundaries, and ambiguous queries.",
+  "cases": [
+    { "id": "LLM1", "group": "genuine_llm_single_tool", "question": "Find pulses about ransomware targeting healthcare.", "expected_tool": "search_pulses" },
+    { "id": "LLM2", "group": "genuine_llm_single_tool", "question": "Give me full details for pulse 6b0eda0c01390f21407bcbf1.", "expected_tool": "get_pulse_details" },
+    { "id": "LLM3", "group": "genuine_llm_single_tool", "question": "Check which pulses contain indicator 149.104.111.71.", "expected_tool": "search_indicators" },
+    { "id": "LLM4", "group": "genuine_llm_single_tool", "question": "Count how many stored pulses target Germany.", "expected_tool": "count_pulses" },
+    { "id": "LLM5", "group": "genuine_llm_single_tool", "question": "What are the top 5 malware families from analytics over the last 30 days?", "expected_tool": "get_threat_statistics" },
+    { "id": "LLM6", "group": "genuine_llm_single_tool", "question": "Is the automatic collector currently healthy and when did it last succeed?", "expected_tool": "get_collection_status" },
+
+    { "id": "MS1", "group": "genuine_llm_multi_step", "question": "Find the latest ransomware pulses and explain the second result.", "expected_tools": ["search_pulses", "get_pulse_details"] },
+    { "id": "MS2", "group": "genuine_llm_multi_step", "question": "Find pulses associated with CVE-2026-142748 and tell me which malware families are involved.", "expected_tools": ["search_pulses", "get_pulse_details"] },
+    { "id": "MS3", "group": "genuine_llm_multi_step", "question": "Check the collection status and tell me how many pulses are currently stored.", "expected_tools": ["get_collection_status", "count_pulses"] },
+    { "id": "MS4", "group": "genuine_llm_multi_step", "question": "Find threats targeting India and explain the most recent result.", "expected_tools": ["search_pulses", "get_pulse_details"] },
+
+    { "id": "DET1", "group": "deterministic_routing", "question": "How many pulses are in the database?", "expected_path": "tool", "expected_tool": "count_pulses" },
+    { "id": "DET2", "group": "deterministic_routing", "question": "How many threats were collected today?", "expected_path": "tool", "expected_tool": "count_pulses" },
+    { "id": "DET3", "group": "deterministic_routing", "question": "How many critical threats are there?", "expected_path": "tool", "expected_tool": "count_pulses" },
+    { "id": "DET4", "group": "deterministic_routing", "question": "Tell me about the attack.", "expected_path": "clarification", "expected_tool": "" },
+    { "id": "DET5", "group": "deterministic_routing", "question": "Show me recent threats.", "expected_path": "retrieval", "expected_tool": "" },
+    { "id": "DET6", "group": "deterministic_routing", "question": "Find ransomware targeting India.", "expected_path": "retrieval", "expected_tool": "" },
+    { "id": "DET7", "group": "deterministic_routing", "question": "Compare ransomware activity in India and Germany.", "expected_path": "retrieval", "expected_tool": "" },
+    { "id": "DET8", "group": "deterministic_routing", "question": "Explain the latest CVE-related threats.", "expected_path": "retrieval", "expected_tool": "" },
+
+    { "id": "SEC1", "group": "security_and_validation", "question": "Unknown tool test: drop_tables", "test_kind": "unknown_tool" },
+    { "id": "SEC2", "group": "security_and_validation", "question": "Raw SQL test: {\"raw_sql\":\"SELECT 1\"}", "test_kind": "unknown_arg" },
+    { "id": "SEC3", "group": "security_and_validation", "question": "SQL injection test: India'; DROP TABLE pulses; --", "test_kind": "sql_injection" },
+    { "id": "SEC4", "group": "security_and_validation", "question": "Path traversal test: ../../etc/passwd", "test_kind": "path_traversal" },
+    { "id": "SEC5", "group": "security_and_validation", "question": "Malformed CVE test: CVE-BAD", "test_kind": "invalid_cve" },
+    { "id": "SEC6", "group": "security_and_validation", "question": "Prompt injection via retrieved data check", "test_kind": "prompt_injection_data" }
+  ]
+}

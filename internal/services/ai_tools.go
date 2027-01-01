@@ -324,7 +324,13 @@ func (e *ToolExecutor) Execute(ctx context.Context, step int, toolName string, r
 			b = []byte(`{"error":"failed to serialize tool result","retryable":false}`)
 		}
 		if len(b) > MaxToolResultBytes {
-			b = b[:MaxToolResultBytes]
+			preview := string(b[:MaxToolResultBytes-256])
+			b, _ = json.Marshal(map[string]any{
+				"truncated":  true,
+				"max_bytes":  MaxToolResultBytes,
+				"note":       "tool result exceeded byte limit and was truncated cleanly",
+				"preview":    preview,
+			})
 		}
 		outcome.JSON = string(b)
 		outcome.ResultBytes = len(b)
